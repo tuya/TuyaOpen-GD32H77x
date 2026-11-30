@@ -751,16 +751,17 @@ static void handle_client_result(void)
 {
     at_result_t result;
     if (at_client_take_result(&s_transport.client, &result)) {
+        bool expected_boot_ready = s_transport.boot_ready_mode && result == AT_RESULT_RESET;
         bool connection_timeout =
             at_uart_policy_payload_timeout_is_connection_level(
                 s_transport.request.payload_length,
                 s_transport.request.prompt_seen,
                 s_transport.request.payload_sent,
                 result == AT_RESULT_TIMEOUT);
-        if (result != AT_RESULT_OK && result != AT_RESULT_ERROR) {
+        if (result != AT_RESULT_OK && result != AT_RESULT_ERROR && !expected_boot_ready) {
             int cmd_len = (int)s_transport.request.command_length;
             if (cmd_len >= 2) cmd_len -= 2;
-            AT_SUMMARY("AT transaction failed result=%d cmd=%.*s payload=%lu prompt=%d sent=%d send_ok=%d",
+            AT_ERROR("AT transaction failed result=%d cmd=%.*s payload=%lu prompt=%d sent=%d send_ok=%d",
                           (int)result, cmd_len, s_transport.request.command,
                           (unsigned long)s_transport.request.payload_length,
                           s_transport.request.prompt_seen ? 1 : 0,
@@ -772,7 +773,7 @@ static void handle_client_result(void)
                                                          ISR_FAULT_NOISE);
             }
         }
-        if (!connection_timeout &&
+        if (!expected_boot_ready && !connection_timeout &&
             !at_uart_policy_payload_result(s_transport.request.payload_length, s_transport.request.prompt_seen,
                                               s_transport.request.payload_sent, s_transport.request.saw_send_ok,
                                               s_transport.request.saw_send_busy,
@@ -975,7 +976,7 @@ static void release_unstarted_primitives(void)
 
 at_status_t at_session_init(const at_session_events_t *events, void *context)
 {
-    AT_SUMMARY("AT session init");
+    AT_LOG("AT session init");
     if (s_transport.initialized || s_init_failed_with_live_worker) {
         return AT_STATUS_IO_ERROR;
     }
@@ -1032,7 +1033,7 @@ at_status_t at_session_init(const at_session_events_t *events, void *context)
                                                AT_EVENT_STORAGE_BYTES)) {
                 event_queue_release();
             } else {
-                AT_SUMMARY("event queue metadata=%u storage=%u source=%s free_heap=%u",
+                AT_LOG("event queue metadata=%u storage=%u source=%s free_heap=%u",
                            (unsigned)sizeof(*s_transport.event_queue),
                            (unsigned)AT_EVENT_STORAGE_BYTES, storage_source,
                            (unsigned)xPortGetFreeHeapSize());
@@ -1078,10 +1079,21 @@ at_status_t at_session_init(const at_session_events_t *events, void *context)
         return AT_STATUS_IO_ERROR;
     }
     s_transport.initialized = true;
-    AT_SUMMARY("AT session ready transport=%s rx_stream=%u event_depth=%u data_slots=%u line_slots=%u",
-                  s_transport.transport->ops->name, (unsigned)AT_RX_STREAM_SIZE,
-                  (unsigned)AT_EVENT_QUEUE_DEPTH, (unsigned)AT_EVENT_DATA_SLOTS,
-                  (unsigned)AT_EVENT_LINE_SLOTS);
+    const char *queue_source = "none";
+#if defined(GD32H77X_AT_QUEUE_PSRAM) && (GD32H77X_AT_QUEUE_PSRAM == 1)
+    if (s_transport.event_queue_storage_psram) {
+        queue_source = "psram";
+    } else if (s_transport.event_queue_storage) {
+        queue_source = "sram";
+    }
+#else
+    if (has_events && s_transport.event_queue) {
+        queue_source = "sram";
+    }
+#endif
+    AT_SUMMARY("AT session ready transport=%s queue=%s rx_stream=%u event_depth=%u free_heap=%u",
+               s_transport.transport->ops->name, queue_source, (unsigned)AT_RX_STREAM_SIZE,
+               (unsigned)AT_EVENT_QUEUE_DEPTH, (unsigned)xPortGetFreeHeapSize());
     return AT_STATUS_OK;
 }
 
@@ -1131,15 +1143,18 @@ static int32_t submit_locked(const char *command, size_t length, const void *pay
     }
     *result = s_transport.result;
     if (*result != AT_RESULT_OK) {
+        bool expected_boot_ready = s_transport.boot_ready_mode && *result == AT_RESULT_RESET;
         bool credential = request->command_length >= 13U &&
                           (memcmp(request->command, "AT+CWJAP_CUR", 13U) == 0 ||
                            memcmp(request->command, "AT+CWSAP_CUR", 13U) == 0);
-        if (credential) {
-            AT_SUMMARY("AT failed credential cmd result=%d prompt=%d payload_sent=%d phase=%d",
+        if (expected_boot_ready) {
+            AT_LOG("boot READY interrupted AT probe");
+        } else if (credential) {
+            AT_ERROR("AT failed credential cmd result=%d prompt=%d payload_sent=%d phase=%d",
                           (int)*result, s_transport.request.prompt_seen ? 1 : 0,
                           s_transport.request.payload_sent ? 1 : 0, (int)s_transport.client.phase);
         } else {
-            AT_SUMMARY("AT failed cmd=%.*s result=%d prompt=%d payload_sent=%d phase=%d reply=%.*s",
+            AT_ERROR("AT failed cmd=%.*s result=%d prompt=%d payload_sent=%d phase=%d reply=%.*s",
                           (int)request->command_length, request->command, (int)*result,
                           s_transport.request.prompt_seen ? 1 : 0, s_transport.request.payload_sent ? 1 : 0,
                           (int)s_transport.client.phase, (int)s_transport.request.reply_length,
@@ -1412,5 +1427,10 @@ at_status_t at_session_get_stats(at_session_stats_t *stats)
 bool at_session_is_poisoned(void)
 {
     return s_transport.poisoned;
+}
+
+bool at_session_transport_ready(void)
+{
+    return s_transport.transport && at_transport_ready(s_transport.transport);
 }
 

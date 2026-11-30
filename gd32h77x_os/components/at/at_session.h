@@ -84,6 +84,7 @@ at_status_t at_session_get_capabilities(at_capabilities_t *capabilities);
 at_status_t at_session_wait_events(uint32_t watermark, uint32_t timeout_ms);
 at_status_t at_session_get_stats(at_session_stats_t *stats);
 bool at_session_is_poisoned(void);
+bool at_session_transport_ready(void);
 /* Dumps the most recent raw RX bytes; diagnostics only. */
 void at_session_dump_rx_trace(const char *tag);
 

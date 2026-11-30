@@ -31,9 +31,10 @@
 #define PENDING_RAW_COUNT 4U
 #define PENDING_FINAL_COUNT 16U
 #define PENDING_UDP_COUNT 4U
-#define STREAM_TX_QUEUE_DEPTH 12U
-#define STREAM_TX_QUEUE_MAX_BYTES 32768U
+#define STREAM_TX_QUEUE_DEPTH 3U
+#define STREAM_TX_QUEUE_MAX_BYTES 8192U
 #define STREAM_TX_ASYNC_MIN_BYTES 2048U
+#define SOCKET_STALL_RECOVERY_TIMEOUT_MS 1500U
 #define STREAM_TX_TASK_STACK 2048U
 #define STREAM_TX_TASK_PRIORITY (tskIDLE_PRIORITY + 5U)
 
@@ -189,6 +190,9 @@ static stream_tx_job_t s_stream_tx_jobs[STREAM_TX_QUEUE_DEPTH];
 static size_t s_stream_tx_head;
 static size_t s_stream_tx_count;
 static size_t s_stream_tx_bytes;
+static uint32_t s_stream_tx_drop_jobs;
+static uint32_t s_stream_tx_drop_bytes;
+static uint32_t s_stream_tx_last_drop_log_ms;
 static bool s_initialized;
 static bool s_initializing;
 static bool s_subscribed;
@@ -456,6 +460,12 @@ static at_socket_errno_t fail_with(int error)
     return (at_socket_errno_t)error;
 }
 
+static int32_t run_at(const char *command, const void *payload, size_t payload_length, bool prompt,
+                      char *reply, size_t reply_capacity, size_t *reply_length, uint32_t *watermark);
+static int32_t run_at_with_timeout(const char *command, const void *payload, size_t payload_length, bool prompt,
+                                   char *reply, size_t reply_capacity, size_t *reply_length,
+                                   uint32_t *watermark, uint32_t timeout_ms);
+
 static void mark_stream_send_failed(int idx, uint32_t generation)
 {
     if (!state_lock()) return;
@@ -474,6 +484,25 @@ static void mark_stream_send_failed(int idx, uint32_t generation)
     state_unlock();
     if (cancel_queued) stream_tx_cancel(idx, generation);
     wake_waiters();
+}
+
+static void recover_all_sockets_after_stream_stall(int fd, uint32_t length)
+{
+    char command[32];
+    uint16_t max_clients = s_max_clients ? s_max_clients : SOCKET_COUNT;
+    (void)snprintf(command, sizeof(command), "AT+CIPCLOSE=%u", (unsigned)max_clients);
+    AT_WARN("stream stalled fd=%d len=%u; resetting all module sockets",
+            fd, (unsigned)length);
+    int32_t status = run_at_with_timeout(command, NULL, 0, false, NULL, 0, NULL, NULL,
+                                         SOCKET_STALL_RECOVERY_TIMEOUT_MS);
+    AT_WARN("module socket reset status=%ld", (long)status);
+    at_socket_sleep(100U);
+
+    /* The module close-all path terminates Cip Rcv, closes every client and
+     * clears each TX queue. None of the old H77 descriptors are valid after
+     * that transition, so invalidate them before the upper layer reconnects. */
+    const at_device_event_t reset = {.kind = AT_DEVICE_EVENT_RESET};
+    at_socket_on_device_event(NULL, &reset);
 }
 
 void at_socket_ap_listeners_invalidate(bool invalid)
@@ -639,7 +668,7 @@ static int reserve_slot(at_socket_type_t type)
             s_slots[i].remote_id = -1;
             s_slots[i].lwip_fd = -1;
             s_slots[i].recv_timeout = -1;
-            s_slots[i].send_timeout = type == AT_SOCKET_TYPE_STREAM ? -1 : (int)RPC_TIMEOUT_MS;
+            s_slots[i].send_timeout = (int)RPC_TIMEOUT_MS;
             state_unlock();
             AT_LOG("socket create fd=%u type=%d", i, (int)type);
             return (int)i;
@@ -1020,7 +1049,7 @@ static bool accept_v2_locked(const pending_accept_t *pending)
     socket_slot_clear_locked(accepted); accepted->generation = gen; accepted->state = SLOT_CONNECTED;
     accepted->type = AT_SOCKET_TYPE_STREAM; accepted->remote_id = (int)pending->con_id;
     accepted->remote_generation = pending->generation; accepted->lwip_fd = pending->lwip_fd;
-    accepted->recv_timeout = -1; accepted->send_timeout = -1;
+    accepted->recv_timeout = -1; accepted->send_timeout = (int)RPC_TIMEOUT_MS;
     (void)parse_ipv4(pending->peer_ipv4, &accepted->peer_addr); accepted->peer_port = pending->peer_port;
     unsigned at = (listener->accepted_head + listener->accepted_count++) % ACCEPT_QUEUE_DEPTH;
     listener->accepted[at] = child; listener->accepted_addr[at] = accepted->peer_addr;
@@ -1264,8 +1293,19 @@ static bool stream_tx_process_one(void)
     if (stream_tx_job_connection_valid(&job)) {
         int result = send_common(job.fd, job.data, job.length, false, 0U, 0U, false);
         if (result != (int)job.length) {
-            AT_SUMMARY("stream tx worker incomplete fd=%d gen=%lu len=%u result=%d",
-                       job.fd, (unsigned long)job.generation, (unsigned)job.length, result);
+            ++s_stream_tx_drop_jobs;
+            s_stream_tx_drop_bytes += job.length;
+            uint32_t now = at_socket_now_ms();
+            AT_LOG("stream tx worker incomplete fd=%d gen=%lu len=%u result=%d",
+                   job.fd, (unsigned long)job.generation, (unsigned)job.length, result);
+            if (s_stream_tx_drop_jobs == 1U ||
+                (uint32_t)(now - s_stream_tx_last_drop_log_ms) >= 1000U) {
+                AT_WARN("stream tx backpressure dropped=%lu bytes=%lu last_len=%u result=%d",
+                        (unsigned long)s_stream_tx_drop_jobs,
+                        (unsigned long)s_stream_tx_drop_bytes,
+                        (unsigned)job.length, result);
+                s_stream_tx_last_drop_log_ms = now;
+            }
         }
     } else {
         AT_LOG("stream tx drop stale fd=%d gen=%lu len=%u", job.fd,
@@ -1423,15 +1463,19 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
     }
     if (length == 0U) return AT_SOCKET_ERRNO_NONE;
     if (slot.type == AT_SOCKET_TYPE_DATAGRAM && length > s_max_send) return fail_with(AT_SOCKET_ERRNO_MESSAGE_TOO_LARGE);
+    /* A caller that selected an explicit send timeout owns stream ordering
+     * (TLS does this). Never acknowledge such a write before CIPSEND completes:
+     * dropping a queued TLS record would desynchronise the whole TLS stream. */
     if (queueable && !explicit_peer && slot.type == AT_SOCKET_TYPE_STREAM &&
         slot.state == SLOT_CONNECTED &&
+        slot.send_timeout < 0 &&
         length >= STREAM_TX_ASYNC_MIN_BYTES) {
         at_socket_errno_t queued = stream_tx_enqueue(fd, slot.generation, buf, length);
         if (queued == AT_SOCKET_ERRNO_NONE) {
             return (int)length;
         }
-        AT_SUMMARY("stream tx backpressure fd=%d len=%u errno=%d",
-                   fd, (unsigned)length, (int)queued);
+        AT_LOG("stream tx enqueue rejected fd=%d len=%u errno=%d",
+               fd, (unsigned)length, (int)queued);
         return fail_with(queued);
     }
     uint32_t stream_chunk_size = s_max_send < STREAM_TX_CHUNK_SIZE ? s_max_send : STREAM_TX_CHUNK_SIZE;
@@ -1484,7 +1528,6 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
         return fail_with(AT_SOCKET_ERRNO_NOT_CONNECTED);
     }
     char reply[256]; size_t reply_length = 0;
-    bool busy_wait_forever = slot.type == AT_SOCKET_TYPE_STREAM && slot.send_timeout < 0;
     uint32_t requested_timeout = slot.send_timeout < 0 ? RPC_TIMEOUT_MS : (uint32_t)slot.send_timeout;
     uint32_t timeout = requested_timeout;
     if (timeout > RPC_TIMEOUT_MS) {
@@ -1531,16 +1574,30 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
         }
         if (status == AT_STATUS_OK && send_busy) {
             ++send_busy_retries;
+            uint32_t busy_elapsed = at_socket_now_ms() - send_start;
             if (slot.nonblock) {
                 return fail_with(AT_SOCKET_ERRNO_AGAIN);
             }
-            if (!busy_wait_forever && (uint32_t)(at_socket_now_ms() - send_start) >= timeout) {
-                AT_SUMMARY("socket send busy timeout fd=%d remote=%d len=%u retries=%lu reply=%.*s",
-                           fd, slot.remote_id, (unsigned)length,
-                           (unsigned long)send_busy_retries, (int)reply_length, reply);
+            if (busy_elapsed >= timeout) {
+                AT_WARN("socket send busy deadline fd=%d remote=%d len=%u elapsed=%lums retries=%lu",
+                        fd, slot.remote_id, (unsigned)length, (unsigned long)busy_elapsed,
+                        (unsigned long)send_busy_retries);
+                if (slot.type == AT_SOCKET_TYPE_STREAM) {
+                    mark_stream_send_failed(idx, slot.generation);
+                    return fail_with(AT_SOCKET_ERRNO_CONNECTION_RESET);
+                }
                 return fail_with(AT_SOCKET_ERRNO_AGAIN);
             }
-            at_socket_sleep(10U);
+            uint32_t busy_delay_ms = 10U;
+            if (slot.type == AT_SOCKET_TYPE_STREAM) {
+                /* Re-sending a full TLS record every 10 ms while VW553 says
+                 * SEND BUSY creates more SPI traffic without moving TCP data.
+                 * Back off exponentially so the module TX queue can drain. */
+                uint32_t shift = send_busy_retries > 5U ? 5U : send_busy_retries - 1U;
+                busy_delay_ms = 10U << shift;
+                if (busy_delay_ms > 160U) busy_delay_ms = 160U;
+            }
+            at_socket_sleep(busy_delay_ms);
             continue;
         }
         /* A UDP listener created while the module was still in SoftAP mode
@@ -1624,6 +1681,30 @@ at_socket_errno_t at_socket_close(int fd)
     AT_LOG("socket close fd=%d idx=%d state=%d", fd, idx, idx >= 0 ? (int)slot.state : -1);
     if (idx < 0) return fail_with(AT_SOCKET_ERRNO_BAD_FD);
     stream_tx_cancel(fd, slot.generation);
+    if (slot.state == SLOT_FAILED) {
+        /* Always try to retire only the failed connection first. */
+        AT_WARN("failed socket close fd=%d; bounded CIPCLOSE", fd);
+        if (slot.remote_id >= 0) {
+            char command[48];
+            (void)snprintf(command, sizeof(command), "AT+CIPCLOSE=%d", slot.remote_id);
+            int32_t status = run_at_with_timeout(command, NULL, 0, false, NULL, 0, NULL, NULL,
+                                                 SOCKET_STALL_RECOVERY_TIMEOUT_MS);
+            if (status != AT_STATUS_OK) {
+                AT_WARN("failed socket CIPCLOSE failed fd=%d; escalating module reset", fd);
+                recover_all_sockets_after_stream_stall(fd, 0U);
+                return AT_SOCKET_ERRNO_NONE;
+            }
+        }
+        if (state_lock()) {
+            if (s_slots[idx].generation == slot.generation) {
+                uint32_t generation = slot.generation + 1U;
+                socket_slot_clear_locked(&s_slots[idx]);
+                s_slots[idx].generation = generation;
+            }
+            state_unlock();
+        }
+        return AT_SOCKET_ERRNO_NONE;
+    }
     if (slot.state == SLOT_CREATED) {
         if (!state_lock()) return fail_with(AT_SOCKET_ERRNO_BUSY);
         socket_slot_clear_locked(&s_slots[idx]);

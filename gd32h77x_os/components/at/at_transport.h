@@ -13,6 +13,7 @@
 typedef struct at_transport at_transport_t;
 typedef void (*at_transport_rx_cb_t)(void *context, const uint8_t *data, size_t length);
 typedef bool (*at_transport_rx_ready_cb_t)(void *context, size_t length);
+typedef bool (*at_transport_ready_cb_t)(const at_transport_t *transport);
 typedef enum {
     AT_TRANSPORT_FAULT_RX_OVERFLOW = 1U << 0,
     AT_TRANSPORT_FAULT_OVERRUN = 1U << 1,
@@ -38,6 +39,7 @@ typedef struct {
     int (*resume)(at_transport_t *transport);
     void (*flush)(at_transport_t *transport);
     uint32_t (*rx_burst_high_water)(const at_transport_t *transport);
+    at_transport_ready_cb_t ready;
 } at_transport_ops_t;
 
 struct at_transport {
@@ -95,6 +97,12 @@ static inline uint32_t at_transport_rx_burst_high_water(const at_transport_t *tr
     return transport && transport->ops && transport->ops->rx_burst_high_water
                ? transport->ops->rx_burst_high_water(transport)
                : 0U;
+}
+
+static inline bool at_transport_ready(const at_transport_t *transport)
+{
+    return !transport || !transport->ops || !transport->ops->ready ||
+           transport->ops->ready(transport);
 }
 
 #endif /* AT_TRANSPORT_H */

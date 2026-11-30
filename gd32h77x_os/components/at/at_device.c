@@ -27,6 +27,7 @@
 #define AT_PROBE_TIMEOUT_MS 1000U
 #define AT_READY_SETTLE_MS 250U
 #define AT_MODULE_BOOT_PROBE_TIMEOUT_MS 5000U
+#define AT_MODULE_BOOT_LINK_POLL_MS 10U
 #define AT_MODULE_BOOT_PROBE_RETRY_MS 100U
 
 typedef struct {
@@ -46,6 +47,7 @@ static uint32_t s_reset_window_start_ms;
 static uint32_t s_reset_window_count;
 static volatile bool s_isp_mode;
 static SemaphoreHandle_t s_module_reset_mutex;
+static SemaphoreHandle_t s_negotiate_mutex;
 static bool s_module_initialized;
 static bool s_module_initialization_failed;
 static volatile bool s_module_reset_active;
@@ -132,7 +134,7 @@ static void event_line(void *context, const char *line, size_t length)
         s_ready_observed = true;
         reset_active = s_module_reset_active;
         taskEXIT_CRITICAL();
-        AT_SUMMARY("module READY observed reset_active=%d", reset_active ? 1 : 0);
+        AT_LOG("module READY observed reset_active=%d", reset_active ? 1 : 0);
         if (!reset_active) request_recovery();
     }
     const at_device_event_t event = {.kind = AT_DEVICE_EVENT_LINE, .value.line = {line, length}};
@@ -256,7 +258,7 @@ static bool probe_module_once(void)
         taskENTER_CRITICAL();
         s_ready_observed = true;
         taskEXIT_CRITICAL();
-        AT_SUMMARY("module probe interrupted by READY");
+        AT_WARN("boot READY interrupted probe; resynchronizing");
         /* VW553 creates the ATCMD task before READY and may still be draining
          * the command that raced with boot. Let that response settle so the
          * explicit transport recovery below starts from an idle parser. */
@@ -452,7 +454,7 @@ static void recovery_task(void *argument)
         if (s_isp_mode) continue;
 
         at_status_t status = recover_module_after_fault();
-        if (status == AT_STATUS_OK) AT_SUMMARY("module transport recovery complete");
+        if (status == AT_STATUS_OK) AT_LOG("module transport recovery complete");
         else AT_SUMMARY("module transport recovery failed status=%ld", (long)status);
     }
 }
@@ -460,9 +462,10 @@ static void recovery_task(void *argument)
 static void start_recovery_task(void)
 {
     if (!s_module_reset_mutex) s_module_reset_mutex = xSemaphoreCreateMutex();
+    if (!s_negotiate_mutex) s_negotiate_mutex = xSemaphoreCreateMutex();
     if (s_recovery_task_started) return;
     if (!s_recovery_signal) s_recovery_signal = xSemaphoreCreateBinary();
-    if (s_module_reset_mutex && s_recovery_signal &&
+    if (s_module_reset_mutex && s_negotiate_mutex && s_recovery_signal &&
         xTaskCreate(recovery_task, "553_recovery", AT_RECOVERY_STACK_SIZE, NULL,
                     AT_RECOVERY_PRIORITY, NULL) == pdPASS) {
         s_recovery_task_started = true;
@@ -545,9 +548,15 @@ at_status_t at_device_init(void)
 
 at_status_t at_device_negotiate(uint32_t timeout_ms)
 {
-    if (s_isp_mode) return AT_STATUS_NOT_READY;
+    if (s_isp_mode || !timeout_ms) return AT_STATUS_NOT_READY;
     at_status_t status = at_device_init();
     if (status != AT_STATUS_OK) return status;
+    if (!s_negotiate_mutex) return AT_STATUS_NOT_READY;
+    if (xSemaphoreTake(s_negotiate_mutex, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        return AT_STATUS_IO_ERROR;
+    }
+
+    status = AT_STATUS_OK;
 
     bool probe_for_boot = false;
     taskENTER_CRITICAL();
@@ -556,12 +565,21 @@ at_status_t at_device_negotiate(uint32_t timeout_ms)
     }
     taskEXIT_CRITICAL();
     if (probe_for_boot) {
+        (void)at_session_set_boot_ready_mode(true);
         /* H779 and VW553 may leave reset together, while VW553 emits READY
          * before PHY/BLE are fully available. Poll liveness instead of paying a
          * fixed delay on every boot; a host-only reset proceeds immediately. */
         const uint32_t start = device_now_ms();
         bool ready = false;
+        bool link_seen = false;
+        bool probed = false;
         while ((uint32_t)(device_now_ms() - start) < AT_MODULE_BOOT_PROBE_TIMEOUT_MS) {
+            if (!at_session_transport_ready()) {
+                vTaskDelay(pdMS_TO_TICKS(AT_MODULE_BOOT_LINK_POLL_MS));
+                continue;
+            }
+            link_seen = true;
+            probed = true;
             if (probe_module_once()) {
                 ready = true;
                 break;
@@ -572,14 +590,19 @@ at_status_t at_device_negotiate(uint32_t timeout_ms)
         taskENTER_CRITICAL();
         s_boot_probe_done = true;
         taskEXIT_CRITICAL();
-        AT_SUMMARY("module ready poll result=%d elapsed=%ums", ready ? 1 : 0,
+        (void)at_session_set_boot_ready_mode(false);
+        AT_SUMMARY("module ready poll result=%d link=%d probe=%d elapsed=%ums",
+                   ready ? 1 : 0, link_seen ? 1 : 0, probed ? 1 : 0,
                    (unsigned)(device_now_ms() - start));
     }
 
     status = ensure_module_startup_reset();
-    if (status != AT_STATUS_OK) return status;
+    if (status != AT_STATUS_OK) goto done;
     status = at_session_negotiate(timeout_ms);
     if (status != AT_STATUS_OK && at_session_is_poisoned()) request_recovery();
+
+done:
+    xSemaphoreGive(s_negotiate_mutex);
     return status;
 }
 

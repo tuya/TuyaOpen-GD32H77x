@@ -29,6 +29,7 @@ _Static_assert(AT_SPI_WORKER_PRIORITY < configMAX_PRIORITIES,
                "SPI AT worker priority must be a valid FreeRTOS priority");
 #define AT_SPI_POLL_DELAY_MS 1U
 #define AT_SPI_BAD_FRAME_LIMIT 4U
+#define AT_SPI_STARTUP_RESYNC_WINDOW_MS 5000U
 #define AT_SPI_DMA_TX_DONE 1U
 #define AT_SPI_DMA_RX_DONE 2U
 #define AT_SPI_DMA_ERROR 4U
@@ -58,6 +59,7 @@ typedef struct {
     SemaphoreHandle_t worker_idle_sem;
     TaskHandle_t worker;
     uint32_t rx_burst_high_water;
+    uint32_t opened_ms;
     uint8_t bad_frame_count;
     uint16_t resync_bytes;
     at_spi_transport_diag_t diag;
@@ -496,11 +498,25 @@ static void process_received_frame(void)
     memcpy(s_spi.diag.last_rx_header, s_spi.rx_frame, sizeof(s_spi.diag.last_rx_header));
     if (!at_spi_frame_decode_checked(s_spi.rx_frame, &frame, s_spi.rx_payload, &validation)) {
 #if AT_SPI_CS_ONLY
-        if (s_spi.link.phase != AT_SPI_LINK_ESTABLISHED && s_spi.resync_bytes == 0U) {
+        const bool startup_window =
+            (uint32_t)(spi_now_ms() - s_spi.opened_ms) <= AT_SPI_STARTUP_RESYNC_WINDOW_MS;
+        if ((s_spi.link.phase != AT_SPI_LINK_ESTABLISHED || startup_window) &&
+            s_spi.resync_bytes == 0U) {
             const int start = at_spi_frame_find_valid_start(
                 s_spi.rx_frame, AT_SPI_FRAME_SIZE);
             if (start > 0) {
                 s_spi.resync_bytes = (uint16_t)start;
+                if (s_spi.link.phase == AT_SPI_LINK_ESTABLISHED) {
+                    /* A CS-only slave which finishes initialising after the
+                     * master's first clocks can leave the byte stream shifted.
+                     * Once established, the legacy path stopped resyncing and
+                     * every later frame repeated the same offset. During boot
+                     * it is still safe to restart HELLO and consume the shift. */
+                    at_spi_link_init(&s_spi.link);
+                    s_spi.bad_frame_count = 0U;
+                    AT_SUMMARY("SPI startup resync offset=%d elapsed=%lums",
+                               start, (unsigned long)(spi_now_ms() - s_spi.opened_ms));
+                }
             }
         }
 #endif
@@ -668,9 +684,10 @@ static int spi_open(at_transport_t *transport)
         return AT_TRANSPORT_ERROR;
     }
     spi_gpio_and_peripheral_init();
-    AT_SUMMARY("SPI master DMA+IRQ enabled worker_priority=%u", (unsigned)AT_SPI_WORKER_PRIORITY);
-    AT_SUMMARY("SPI protocol=%u cs_only=%u", AT_SPI_PROTOCOL_VERSION, AT_SPI_CS_ONLY);
+    AT_LOG("SPI master DMA+IRQ enabled worker_priority=%u", (unsigned)AT_SPI_WORKER_PRIORITY);
+    AT_LOG("SPI protocol=%u cs_only=%u", AT_SPI_PROTOCOL_VERSION, AT_SPI_CS_ONLY);
     s_spi.opened = true;
+    s_spi.opened_ms = spi_now_ms();
     if (xTaskCreate(spi_worker, "at_spi", AT_SPI_WORKER_STACK, NULL,
                     AT_SPI_WORKER_PRIORITY, &s_spi.worker) != pdPASS) {
         s_spi.opened = false;
@@ -808,6 +825,15 @@ static uint32_t spi_rx_burst_high_water(const at_transport_t *transport)
     return s_spi.rx_burst_high_water;
 }
 
+static bool spi_ready(const at_transport_t *transport)
+{
+    (void)transport;
+    taskENTER_CRITICAL();
+    const bool ready = s_spi.opened && s_spi.link.phase == AT_SPI_LINK_ESTABLISHED;
+    taskEXIT_CRITICAL();
+    return ready;
+}
+
 static const at_transport_ops_t s_spi_ops = {
     .name = "spi",
     .open = spi_open,
@@ -817,6 +843,7 @@ static const at_transport_ops_t s_spi_ops = {
     .resume = spi_resume,
     .flush = spi_flush,
     .rx_burst_high_water = spi_rx_burst_high_water,
+    .ready = spi_ready,
 };
 
 at_transport_t *at_spi_transport_get(void)
