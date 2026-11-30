@@ -127,6 +127,10 @@ static OPERATE_RET __dma2d_config_prepare(const TKL_DMA2D_FRAME_INFO_T *src,
     uint64_t dst_offset;
     uint64_t src_bytes;
     uint64_t dst_bytes;
+    uint32_t src_remaining_width;
+    uint32_t src_remaining_height;
+    uint32_t dst_remaining_width;
+    uint32_t dst_remaining_height;
     OPERATE_RET rt;
 
     if (src == NULL || dst == NULL || cfg == NULL ||
@@ -150,17 +154,22 @@ static OPERATE_RET __dma2d_config_prepare(const TKL_DMA2D_FRAME_INFO_T *src,
     block_width = src->width_cp == 0U ? src->width : src->width_cp;
     block_height = src->height_cp == 0U ? src->height : src->height_cp;
 
-    if (block_width > src->width - src->axis.x_axis) {
-        block_width = src->width - src->axis.x_axis;
+    src_remaining_width = (uint32_t)src->width - src->axis.x_axis;
+    src_remaining_height = (uint32_t)src->height - src->axis.y_axis;
+    dst_remaining_width = (uint32_t)dst->width - dst->axis.x_axis;
+    dst_remaining_height = (uint32_t)dst->height - dst->axis.y_axis;
+
+    if (block_width > src_remaining_width) {
+        block_width = src_remaining_width;
     }
-    if (block_height > src->height - src->axis.y_axis) {
-        block_height = src->height - src->axis.y_axis;
+    if (block_height > src_remaining_height) {
+        block_height = src_remaining_height;
     }
-    if (block_width > dst->width - dst->axis.x_axis) {
-        block_width = dst->width - dst->axis.x_axis;
+    if (block_width > dst_remaining_width) {
+        block_width = dst_remaining_width;
     }
-    if (block_height > dst->height - dst->axis.y_axis) {
-        block_height = dst->height - dst->axis.y_axis;
+    if (block_height > dst_remaining_height) {
+        block_height = dst_remaining_height;
     }
 
     if (block_width == 0U || block_height == 0U ||
