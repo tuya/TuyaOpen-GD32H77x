@@ -80,7 +80,9 @@ static OPERATE_RET __dma2d_format_get(TUYA_FRAME_FMT_E type, bool destination,
             return OPRT_OK;
         case TUYA_FRAME_FMT_RGB888:
             format->ppf = FOREGROUND_PPF_RGB888;
-            format->dpf = IPA_DPF_RGB888;
+            /* IPA RGB888 is BGR in memory; use the BGR destination format so
+             * the output matches the platform's R,G,B byte order. */
+            format->dpf = destination ? IPA_DPF_BGR888 : IPA_DPF_RGB888;
             format->bytes_per_pixel = 3U;
             format->is_yuv422 = false;
             return OPRT_OK;
@@ -214,6 +216,12 @@ static OPERATE_RET __dma2d_config_prepare(const TKL_DMA2D_FRAME_INFO_T *src,
     cfg->ppf = src_format.ppf;
     cfg->dpf = dst_format.dpf;
     cfg->convert = convert || src->type != dst->type;
+    if (!cfg->convert) {
+        /* Same-format copy: keep source and destination formats identical so
+         * the IPA performs a byte-exact copy. The GD32 IPA RGB888 foreground
+         * is BGR in memory, so forcing BGR888 here would swap R/B. */
+        cfg->dpf = cfg->ppf;
+    }
     return OPRT_OK;
 }
 
