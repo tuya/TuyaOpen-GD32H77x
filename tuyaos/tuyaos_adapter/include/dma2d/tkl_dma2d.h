@@ -11,6 +11,7 @@
 #define __TKL_DMA2D_H__
 
 #include "tuya_cloud_types.h"
+#include "tuya_media_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,7 +38,10 @@ typedef struct {
     TKL_DMA2D_POINT_T  axis;        // [in]     : block offset inside the frame buffer
     uint16_t           width_cp;    // [in]     : block width to copy  (0 => whole frame)
     uint16_t           height_cp;   // [in]     : block height to copy (0 => whole frame)
+    TUYA_YUV422_ORDER_E yuv_order;  // [in]     : packed YUV422 byte order
 } TKL_DMA2D_FRAME_INFO_T;
+
+#define TKL_DMA2D_HAS_YUV422_ORDER 1
 
 typedef void (*TUYA_DMA2D_IRQ_CB)(TUYA_DMA2D_IRQ_E type, void *args);
 

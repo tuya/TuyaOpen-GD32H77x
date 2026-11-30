@@ -68,7 +68,9 @@ typedef struct {
 
 static GD32H77X_DMA2D_STATE s_dma2d;
 
-static OPERATE_RET __dma2d_format_get(TUYA_FRAME_FMT_E type, bool destination,
+static OPERATE_RET __dma2d_format_get(TUYA_FRAME_FMT_E type,
+                                      TUYA_YUV422_ORDER_E yuv_order,
+                                      bool destination,
                                       GD32H77X_DMA2D_FORMAT *format)
 {
     switch (type) {
@@ -91,8 +93,8 @@ static OPERATE_RET __dma2d_format_get(TUYA_FRAME_FMT_E type, bool destination,
                 /* IPA has no YUV422 destination pixel format. */
                 return OPRT_NOT_SUPPORTED;
             }
-            /* TUYA_FRAME_FMT_YUV422 defaults to packed UYVY byte order. */
-            format->ppf = FOREGROUND_PPF_UYVY422_1P;
+            format->ppf = (yuv_order == TUYA_YUV422_YUYV) ?
+                          FOREGROUND_PPF_YUYV422_1P : FOREGROUND_PPF_UYVY422_1P;
             format->dpf = 0U;
             format->bytes_per_pixel = 2U;
             format->is_yuv422 = true;
@@ -144,11 +146,11 @@ static OPERATE_RET __dma2d_config_prepare(const TKL_DMA2D_FRAME_INFO_T *src,
         return OPRT_INVALID_PARM;
     }
 
-    rt = __dma2d_format_get(src->type, false, &src_format);
+    rt = __dma2d_format_get(src->type, src->yuv_order, false, &src_format);
     if (rt != OPRT_OK) {
         return rt;
     }
-    rt = __dma2d_format_get(dst->type, true, &dst_format);
+    rt = __dma2d_format_get(dst->type, dst->yuv_order, true, &dst_format);
     if (rt != OPRT_OK) {
         return rt;
     }
