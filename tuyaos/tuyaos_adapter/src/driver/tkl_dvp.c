@@ -26,6 +26,7 @@
 #include "tkl_pinmux.h"
 
 #define GD32H77X_DVP_TIMEOUT_MS 1500U
+#define GD32H77X_DVP_DROP_LOG_MS 5000U
 
 typedef struct {
     TUYA_PIN_FUNC_E func;
@@ -73,6 +74,16 @@ typedef struct {
     uint32_t frame_id;
     uint32_t capture_attempts;
     uint32_t last_capture_ms;
+    uint32_t total_captures;
+    uint32_t rejected_captures;
+    uint32_t logged_rejections;
+    uint32_t last_drop_log_ms;
+    /* Retain the latest failed capture details for debugger inspection. */
+    uint32_t last_drop_remaining;
+    uint32_t last_drop_stat0;
+    uint32_t last_drop_stat1;
+    uint32_t last_drop_dma_flags;
+    uint32_t last_drop_duration_ms;
 } GD32H77X_DVP_STATE;
 
 static GD32H77X_DVP_STATE s_dvp;
@@ -253,7 +264,13 @@ static void __dvp_dma_config(uint32_t memory_addr, uint32_t words)
     cfg.memory0_addr = memory_addr;
     cfg.memory_width = DMA_MEMORY_WIDTH_32BIT;
     cfg.memory_inc = DMA_MEMORY_INCREASE_ENABLE;
-    cfg.memory_burst_width = DMA_MEMORY_BURST_SINGLE;
+    /* Frames are 32-byte aligned. Drain the full four-word FIFO in one memory
+     * burst to avoid DCI overruns while preview rendering also accesses PSRAM.
+     * Keep single transfers for frame sizes without a complete four-word tail.
+     * Each beat remains a 32-bit transfer, including on strict-access PSRAM.
+     */
+    cfg.memory_burst_width = (words % 4U == 0U) ?
+                             DMA_MEMORY_BURST_4_BEAT : DMA_MEMORY_BURST_SINGLE;
     cfg.periph_burst_width = DMA_PERIPH_BURST_SINGLE;
     cfg.critical_value = DMA_FIFO_4_WORD;
     cfg.circular_mode = DMA_CIRCULAR_MODE_DISABLE;
@@ -280,10 +297,11 @@ static bool __dvp_capture_frame(TUYA_DVP_FRAME_MANAGE_T *frame)
     bool complete = false;
     bool draining = false;
 
-    if (frame == NULL || frame->data == NULL ||
+    if (frame == NULL || frame->data == NULL || ((uintptr_t)frame->data & 31U) != 0U ||
         frame->data_len < s_dvp.frame_bytes) {
         return false;
     }
+    ++s_dvp.total_captures;
 
     SCB_CleanInvalidateDCache_by_Addr((volatile void *)frame->data,
                                       (int32_t)s_dvp.frame_bytes);
@@ -344,16 +362,47 @@ static bool __dvp_capture_frame(TUYA_DVP_FRAME_MANAGE_T *frame)
     uint32_t stat1 = DCI_STAT1;
     bool dma_full = dma_flag_get(DMA1, DMA_CH7, DMA_FLAG_FTF) == SET;
     bool frame_end = dci_flag_get(DCI_FLAG_EF) == SET;
+    bool dma_error = dma_flag_get(DMA1, DMA_CH7,
+                                  DMA_FLAG_FEE | DMA_FLAG_SDE | DMA_FLAG_TAE) != RESET;
+    uint32_t dma_flags = DMA_INTF1(DMA1);
     s_dvp.last_capture_ms = (uint32_t)tal_system_get_millisecond() - start_ms;
     __dvp_stop_hw();
+    if (!complete) {
+        ++s_dvp.rejected_captures;
+        ++s_dvp.capture_attempts;
+        s_dvp.last_drop_remaining = remaining;
+        s_dvp.last_drop_stat0 = stat0;
+        s_dvp.last_drop_stat1 = stat1;
+        s_dvp.last_drop_dma_flags = dma_flags;
+        s_dvp.last_drop_duration_ms = s_dvp.last_capture_ms;
+    }
     if (complete) {
         SCB_InvalidateDCache_by_Addr((volatile void *)frame->data,
                                      (int32_t)s_dvp.frame_bytes);
-    } else if (s_dvp.capture_attempts < 4U) {
-        PR_WARN("DVP capture rejected attempt=%u dma_full=%u frame_end=%u remaining=%u stat0=%08X stat1=%08X",
-                (unsigned)++s_dvp.capture_attempts,
-                (unsigned)dma_full, (unsigned)frame_end,
-                (unsigned)remaining, (unsigned)stat0, (unsigned)stat1);
+    } else {
+        uint32_t now = (uint32_t)tal_system_get_millisecond();
+        if (s_dvp.logged_rejections == 0U ||
+            (uint32_t)(now - s_dvp.last_drop_log_ms) >= GD32H77X_DVP_DROP_LOG_MS) {
+            const char *cause = "incomplete";
+            if ((stat1 & DCI_STAT1_OVRF) != 0U) {
+                cause = "fifo overflow";
+            } else if ((stat1 & DCI_STAT1_ESEF) != 0U) {
+                cause = "sync error";
+            } else if (dma_error) {
+                cause = "dma error";
+            } else if (s_dvp.last_capture_ms >= GD32H77X_DVP_TIMEOUT_MS) {
+                cause = "timeout";
+            } else if (dma_full && !frame_end) {
+                cause = "missing frame end";
+            } else if (frame_end && !dma_full) {
+                cause = "short frame";
+            }
+            PR_WARN("DVP dropped=%u (+%u), last=%s",
+                    (unsigned)s_dvp.rejected_captures,
+                    (unsigned)(s_dvp.rejected_captures - s_dvp.logged_rejections), cause);
+            s_dvp.logged_rejections = s_dvp.rejected_captures;
+            s_dvp.last_drop_log_ms = now;
+        }
     }
     return complete;
 }
@@ -393,11 +442,6 @@ static void __dvp_capture_task(void *arg)
             frame->height = s_dvp.cfg.height;
             frame->data_len = s_dvp.frame_bytes;
             frame->total_frame_len = s_dvp.frame_bytes;
-            if (s_dvp.frame_id <= 5U || (s_dvp.frame_id % 30U) == 0U) {
-                PR_NOTICE("DVP frame %u capture=%ums",
-                          (unsigned)s_dvp.frame_id,
-                          (unsigned)s_dvp.last_capture_ms);
-            }
             if (s_dvp.cfg.inter_cfg.post_cb != NULL) {
                 OPERATE_RET rt = s_dvp.cfg.inter_cfg.post_cb(
                     frame, s_dvp.cfg.inter_cfg.cb_param);
@@ -426,7 +470,10 @@ static OPERATE_RET __dvp_config_validate(const TUYA_DVP_CFG_T *cfg)
     }
 
     frame_bytes = (uint64_t)cfg->width * cfg->height * 2U;
-    if (frame_bytes == 0U || (frame_bytes % sizeof(uint32_t)) != 0U ||
+    /* TODO(CAM-001): support uninterrupted segmented DMA for large frames.
+     * Keep the counter bound until complete-frame segment handling is validated.
+     */
+    if (frame_bytes == 0U || (frame_bytes % sizeof(uint32_t)) != 0U || (cfg->width & 1U) != 0U ||
         frame_bytes / sizeof(uint32_t) > UINT16_MAX) {
         return OPRT_NOT_SUPPORTED;
     }

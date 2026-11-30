@@ -426,11 +426,12 @@ static OPERATE_RET __tkl_vendor_mapping_crosscheck(void)
     SCB_InvalidateDCache_by_Addr((volatile void *)mapped,
                                  (int32_t)TKL_PSRAM_CROSSCHECK_SIZE);
     for (uint32_t index = 0U; index < TKL_PSRAM_CROSSCHECK_SIZE; ++index) {
-        if (mapped[index] != s_psram_crosscheck_tx[index]) {
-            tkl_log_output("[PSRAM-X] indirect-write -> mapped-byte-read FAIL "
+        uint32_t word = ((volatile uint32_t *)mapped)[index / sizeof(uint32_t)];
+        uint8_t  byte = (uint8_t)(word >> ((index % sizeof(uint32_t)) * 8U));
+        if (byte != s_psram_crosscheck_tx[index]) {
+            tkl_log_output("[PSRAM-X] indirect-write -> mapped-word-read FAIL "
                            "index=%u expected=%02x got=%02x\r\n",
-                           (unsigned)index, s_psram_crosscheck_tx[index],
-                           mapped[index]);
+                           (unsigned)index, s_psram_crosscheck_tx[index], byte);
             aps6404_memory_map_disable(&s_vendor_psram);
             return OPRT_COM_ERROR;
         }
@@ -480,9 +481,10 @@ static OPERATE_RET __tkl_vendor_mapping_crosscheck(void)
         }
     }
     for (uint32_t index = 0U; index < TKL_PSRAM_CROSSCHECK_SIZE; ++index) {
-        if (mapped[index] != s_psram_crosscheck_tx[index]) {
-            tkl_log_output("[PSRAM-X] mapped byte read FAIL index=%u\r\n",
-                           (unsigned)index);
+        uint32_t word = ((volatile uint32_t *)mapped)[index / sizeof(uint32_t)];
+        uint8_t  byte = (uint8_t)(word >> ((index % sizeof(uint32_t)) * 8U));
+        if (byte != s_psram_crosscheck_tx[index]) {
+            tkl_log_output("[PSRAM-X] mapped word read FAIL index=%u\r\n", (unsigned)index);
             aps6404_memory_map_disable(&s_vendor_psram);
             return OPRT_COM_ERROR;
         }
