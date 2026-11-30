@@ -12,6 +12,8 @@
 #define AT_SPI_FRAME_SIZE 256U
 #define AT_SPI_HEADER_SIZE 16U
 #define AT_SPI_PAYLOAD_SIZE (AT_SPI_FRAME_SIZE - AT_SPI_HEADER_SIZE)
+#define AT_SPI_MAGIC_BYTE_0 0xA7U
+#define AT_SPI_MAGIC_BYTE_1 0x5CU
 #ifndef AT_SPI_CS_ONLY
 #define AT_SPI_CS_ONLY 0
 #endif
@@ -81,6 +83,10 @@ bool at_spi_frame_decode_checked(const uint8_t input[AT_SPI_FRAME_SIZE],
                                  at_spi_frame_t *frame,
                                  uint8_t payload[AT_SPI_PAYLOAD_SIZE],
                                  at_spi_frame_validation_t *validation);
+
+/* Find a complete, header-valid frame at any byte offset in a RX window.
+ * Returns -1 when no frame header is present. */
+int at_spi_frame_find_valid_start(const uint8_t *input, size_t size);
 
 uint16_t at_spi_crc16_ccitt_false(const uint8_t *data, size_t length);
 

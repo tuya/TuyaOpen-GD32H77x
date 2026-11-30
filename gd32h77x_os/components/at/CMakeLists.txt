@@ -11,6 +11,16 @@ add_library(gd32h77x_at_core STATIC
 target_include_directories(gd32h77x_at_core PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 target_link_libraries(gd32h77x_at_core PUBLIC gd32h77x_freertos gd32h77x_gd32_sdk)
 
+# The APS6408L mapped window requires 32-byte aligned storage and 32-bit
+# aligned load/store operations. Use mapped PSRAM for the AT payload pool when
+# the board enables PSRAM, with a boot-time pattern check and SRAM fallback.
+option(GD32H77X_AT_QUEUE_USE_PSRAM
+    "Store the AT event payload pool in mapped PSRAM" ON)
+if(CONFIG_ENABLE_GD32H77X_PSRAM AND GD32H77X_AT_QUEUE_USE_PSRAM)
+    target_compile_definitions(gd32h77x_at_core PRIVATE GD32H77X_AT_QUEUE_PSRAM=1)
+    target_link_libraries(gd32h77x_at_core PUBLIC gd32h77x_drivers)
+endif()
+
 if(CONFIG_ENABLE_GD32H77X_AT_TRANSPORT_SPI)
     target_compile_definitions(gd32h77x_at_core PRIVATE AT_TRANSPORT_SPI=1)
     add_library(gd32h77x_at_spi_transport INTERFACE)

@@ -38,6 +38,7 @@ typedef struct {
 #define SPI_TX_DMA_CH 5U
 #define SPI_RX_DMA_CH 4U
 #define SPI_TX_DMA_CH 5U
+#define DMA_INTF_HTFIF 2U
 #define DMA_INTF_FTFIF 1U
 #define SPI_DMA_RECEIVE 1U
 #define SPI_DMA_TRANSMIT 2U
@@ -58,11 +59,14 @@ typedef struct {
 #define DMA_PERIPH_INCREASE_DISABLE 0U
 #define DMA_MEMORY_INCREASE_ENABLE 1U
 #define DMA_CIRCULAR_MODE_DISABLE 0U
+#define DMA_CIRCULAR_MODE_ENABLE 1U
 #define DMA_PERIPH_TO_MEMORY 0U
 #define DMA_MEMORY_TO_PERIPH 1U
 #define DMA_MEMORY_0 0U
 #define DMA_SUBPERI3 3U
 #define DMA_INT_FTF 1U
+#define DMA_INT_FLAG_FTF 1U
+#define DMA_INT_FLAG_HTF 2U
 #define SPI_DATA (*(volatile uint32_t *)0x1000U)
 
 void rcu_periph_clock_enable(uint32_t);
@@ -95,5 +99,7 @@ void dma_transfer_number_config(uint32_t, uint32_t);
 void dma_memory_address_generation_config(uint32_t, uint32_t);
 void dma_channel_enable(uint32_t);
 FlagStatus dma_flag_get(uint32_t, uint32_t);
+void dma_interrupt_flag_clear(uint32_t, uint32_t);
+FlagStatus dma_interrupt_flag_get(uint32_t, uint32_t);
 
 #endif

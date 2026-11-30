@@ -222,9 +222,11 @@ bool at_uart_policy_request_pending_expired(bool request_active, bool request_st
 }
 
 bool at_uart_policy_payload_result(size_t payload_length, bool prompt_seen, bool payload_sent,
-                                      bool saw_send_ok, bool saw_send_fail, bool final_ok)
+                                      bool saw_send_ok, bool saw_send_busy, bool saw_send_fail,
+                                      bool final_ok)
 {
-    return !payload_length || !final_ok || (prompt_seen && payload_sent && saw_send_ok && !saw_send_fail);
+    return !payload_length || !final_ok ||
+           (prompt_seen && payload_sent && (saw_send_ok || saw_send_busy) && !saw_send_fail);
 }
 
 bool at_uart_policy_payload_timeout_is_connection_level(size_t payload_length, bool prompt_seen,

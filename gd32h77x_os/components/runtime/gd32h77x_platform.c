@@ -178,7 +178,14 @@ void gd32h77x_platform_init(void)
 static void raw_write(const char *data, size_t size)
 {
     for (size_t i = 0; i < size; ++i) {
+        /* Boot logging is best-effort. A missing console clock, pin mux or
+         * debug probe must not strand app_entry() before the application can
+         * initialize the network and peripherals. */
+        uint32_t spin = 0U;
         while (usart_flag_get(GD32H77X_CONSOLE_USART, USART_FLAG_TBE) == RESET) {
+            if (++spin >= 20000U) {
+                return;
+            }
         }
         usart_data_transmit(GD32H77X_CONSOLE_USART, (uint8_t)data[i]);
     }

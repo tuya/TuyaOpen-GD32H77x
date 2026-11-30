@@ -42,6 +42,8 @@ static uint8_t s_ble_rx[AT_BLE_RX_MAX];
 static size_t s_ble_rx_length;
 static uint8_t s_ble_rx_conn;
 static bool s_ble_rx_dropped;
+static bool s_ble_link_up;
+static uint8_t s_ble_link_conn;
 
 static void ble_rx_log_hex(void)
 {
@@ -79,8 +81,12 @@ static OPERATE_RET ble_execute(const char *command, const uint8_t *payload, size
                                     .payload_length = payload_length,
                                     .wait_prompt = payload != NULL,
                                     .timeout_ms = AT_BLE_TIMEOUT_MS};
-    if (tuya_at_status_to_oprt(at_device_execute(&request, &result)) != OPRT_OK ||
-        result != AT_RESULT_OK) {
+    int32_t status = at_device_execute(&request, &result);
+    OPERATE_RET op_status = tuya_at_status_to_oprt(status);
+    if (op_status != OPRT_OK || result != AT_RESULT_OK) {
+        size_t command_name_length = strcspn(command, "=");
+        AT_SUMMARY("BLE AT failed cmd=%.*s status=%ld result=%d", (int)command_name_length,
+                   command, (long)status, (int)result);
         return OPRT_COM_ERROR;
     }
     return OPRT_OK;
@@ -100,11 +106,26 @@ static void ble_gap_event(TKL_BLE_GAP_EVT_TYPE_E type, uint16_t conn_handle, int
     s_gap_callback(&event);
 }
 
+static void ble_link_up_once(uint8_t conn_id)
+{
+    if (s_ble_link_up && s_ble_link_conn == conn_id) return;
+    s_ble_link_up = true;
+    s_ble_link_conn = conn_id;
+    AT_SUMMARY("BLE link up conn=%u%s", (unsigned)conn_id, s_gap_callback ? "" : " (no gap callback)");
+    ble_gap_event(TKL_BLE_GAP_EVT_CONNECT, conn_id, 0);
+}
+
 static void ble_device_event(void *context, const at_device_event_t *event)
 {
     (void)context;
     if (!event) return;
     if (event->kind == AT_DEVICE_EVENT_BLE_DATA && s_gatt_callback) {
+        AT_SUMMARY("BLE RX data conn=%u len=%u final=%u", (unsigned)event->value.ble_data.conn_id,
+                   (unsigned)event->value.ble_data.length, event->value.ble_data.final ? 1U : 0U);
+        /* Some gateway builds race the CONN URC against the first GATT write.
+         * Recover the host-side link context before dispatching the packet so
+         * the core BLE manager can install peer handles and accept the write. */
+        ble_link_up_once(event->value.ble_data.conn_id);
         if (s_ble_rx_length == 0U) s_ble_rx_conn = event->value.ble_data.conn_id;
         if (s_ble_rx_conn != event->value.ble_data.conn_id ||
             event->value.ble_data.length > sizeof(s_ble_rx) - s_ble_rx_length) {
@@ -148,14 +169,29 @@ static void ble_device_event(void *context, const at_device_event_t *event)
         line[length] = '\0';
         unsigned conn = 0U;
         unsigned reason = 0U;
+        if (memcmp(line, AT_WIRE_BLE_EVENT_PREFIX, sizeof(AT_WIRE_BLE_EVENT_PREFIX) - 1U) == 0 ||
+            strncmp(line, "connect success. conn idx:", 26U) == 0 ||
+            strncmp(line, "disconnected. conn idx:", 23U) == 0) {
+            AT_SUMMARY("BLE LINE %s", line);
+        }
         if (sscanf(line, AT_WIRE_BLE_CONNECT_SCAN_FMT, &conn) == 1 && conn <= UINT8_MAX) {
-            ble_gap_event(TKL_BLE_GAP_EVT_CONNECT, (uint16_t)conn, 0);
+            ble_link_up_once((uint8_t)conn);
+        } else if (sscanf(line, "connect success. conn idx:%u", &conn) == 1 && conn <= UINT8_MAX) {
+            ble_link_up_once((uint8_t)conn);
         } else if (sscanf(line, AT_WIRE_BLE_DISCONNECT_SCAN_FMT, &conn, &reason) == 2 &&
                    conn <= UINT8_MAX) {
+            AT_SUMMARY("BLE link down conn=%u reason=%u", conn, reason);
+            s_ble_link_up = false;
             ble_gap_event(TKL_BLE_GAP_EVT_DISCONNECT, (uint16_t)conn, (int)reason);
+        } else if (sscanf(line, "disconnected. conn idx: %u", &conn) == 1 && conn <= UINT8_MAX) {
+            AT_SUMMARY("BLE link down conn=%u (sdk line)", conn);
+            s_ble_link_up = false;
+            ble_gap_event(TKL_BLE_GAP_EVT_DISCONNECT, (uint16_t)conn, 0);
         } else if (sscanf(line, AT_WIRE_BLE_SUBSCRIBE_SCAN_FMT, &conn, &reason) == 2 &&
                    conn <= UINT8_MAX &&
                    reason <= 1U && s_gatt_callback) {
+            AT_SUMMARY("BLE subscribe conn=%u enabled=%u", conn, reason);
+            if (reason != 0U) ble_link_up_once((uint8_t)conn);
             TKL_BLE_GATT_PARAMS_EVT_T gatt = {.type = TKL_BLE_GATT_EVT_SUBSCRIBE,
                                               .conn_handle = (uint16_t)conn,
                                               .result = 0};
@@ -231,6 +267,8 @@ OPERATE_RET tkl_ble_stack_deinit(uint8_t role)
     (void)ble_execute("AT+BLEADVSTOP=0", NULL, 0U);
     (void)ble_execute("AT+BLEDISABLE", NULL, 0U);
     s_ble_initialized = false;
+    s_ble_link_up = false;
+    s_ble_link_conn = 0U;
     ble_gap_event(TKL_BLE_EVT_STACK_DEINIT, TKL_BLE_GATT_INVALID_HANDLE, 0);
     return OPRT_OK;
     // --- END: user implements ---
@@ -339,6 +377,7 @@ OPERATE_RET tkl_ble_gap_adv_start(TKL_BLE_GAP_ADV_PARAMS_T const *p_adv_params)
     int written = snprintf(command, sizeof(command), "AT+BLEADVSTART=0,%X,%X", interval, channels);
     if (written < 0 || (size_t)written >= sizeof(command)) return OPRT_INVALID_PARM;
     OPERATE_RET result = ble_execute(command, NULL, 0U);
+    AT_SUMMARY("BLE adv start status=%d interval_units=0x%X channels=0x%X", result, interval, channels);
     if (result == OPRT_OK) ble_gap_event(TKL_BLE_GAP_EVT_ADV_STATE, TKL_BLE_GATT_INVALID_HANDLE, 0);
     return result;
     // --- END: user implements ---
@@ -372,6 +411,7 @@ OPERATE_RET tkl_ble_gap_adv_rsp_data_set(TKL_BLE_DATA_T const *p_adv, TKL_BLE_DA
     // --- BEGIN: user implements ---
     const TKL_BLE_DATA_T *items[2] = {p_adv, p_scan_rsp};
     const char *prefixes[2] = {"AT+BLEADVDATA=\"", "AT+BLESCANRSPDATA=\""};
+    const char *names[2] = {"adv", "scan_rsp"};
     for (size_t item = 0U; item < 2U; ++item) {
         if (!items[item] || !items[item]->p_data || !items[item]->length) continue;
         if (items[item]->length > TKL_BLE_GAP_ADV_SET_DATA_SIZE_MAX) return OPRT_INVALID_PARM;
@@ -386,6 +426,8 @@ OPERATE_RET tkl_ble_gap_adv_rsp_data_set(TKL_BLE_DATA_T const *p_adv, TKL_BLE_DA
         command[length++] = '\"';
         command[length] = '\0';
         OPERATE_RET result = ble_execute(command, NULL, 0U);
+        AT_SUMMARY("BLE %s data set status=%d len=%u", names[item], result,
+                   (unsigned)items[item]->length);
         if (result != OPRT_OK) return result;
     }
     return OPRT_OK;

@@ -66,6 +66,7 @@ typedef struct {
     uint8_t                  suppress_ipd_ok;
     uint8_t                  stale_ipd_ok_pending;
     bool                     saw_send_ok;
+    bool                     saw_send_busy;
     bool                     plain_ok_payload;
     bool                     command_pending;
     bool                     boot_ready_mode;

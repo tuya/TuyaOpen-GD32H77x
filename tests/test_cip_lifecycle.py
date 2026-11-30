@@ -60,8 +60,8 @@ def main() -> int:
     backend = SOCKET_BACKEND.read_text(errors="replace")
     if "at_device_reset_and_recover()" in backend:
         failures.append("H77 CIPSTART failure still hard-resets VW553")
-    if "STREAM_TX_CHUNK_SIZE 2048U" not in backend:
-        failures.append("stream CIPSEND chunks do not use the VW553 2048-byte limit")
+    if "STREAM_TX_CHUNK_SIZE 4096U" not in backend:
+        failures.append("stream CIPSEND chunks do not use the VW553 4096-byte limit")
     if "mark_stream_send_failed" not in backend:
         failures.append("terminal CIPSEND failure does not invalidate the logical socket")
     if "leaving AT running" not in backend:

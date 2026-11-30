@@ -47,12 +47,14 @@ bool at_module_reset_run(at_module_reset_mode_t mode, const at_module_reset_ops_
     if (mode == AT_MODULE_RESET_STARTUP) {
         const bool probed = ops->probe(context);
         const bool ready_observed = ops->ready_observed && ops->ready_observed(context);
-        if (probed && ready_observed) {
-            /* READY followed by the probe's own OK proves a clean boot. Do not
-             * issue AT+RST and create a second startup transition. */
+        if (probed) {
+            /* An already-running module can answer AT without re-emitting READY
+             * (for example after only the host was reset). A successful probe is
+             * stronger evidence than a missing boot notification, and forcing
+             * AT+RST here can poison or suspend an otherwise healthy SPI link. */
             return true;
         }
-        if (!probed) {
+        {
             /* If a boot READY arrived but the probe still failed, recover the
              * local transport and prove liveness once before treating the
              * module as unresponsive. */

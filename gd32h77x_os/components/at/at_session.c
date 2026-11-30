@@ -21,6 +21,11 @@
 #include "at_commands.h"
 #include "at_status.h"
 
+#if defined(GD32H77X_AT_QUEUE_PSRAM) && (GD32H77X_AT_QUEUE_PSRAM == 1)
+#include "gd32h77x_config.h"
+#include "gd32h77x_psram_pool.h"
+#endif
+
 #include <string.h>
 
 #define AT_RX_STREAM_SIZE       12288U
@@ -54,6 +59,7 @@ typedef struct {
     bool payload_sent;
     bool prompt_seen;
     bool saw_send_ok;
+    bool saw_send_busy;
     bool saw_send_fail;
     bool negotiate;
     at_capabilities_t capabilities;
@@ -73,6 +79,11 @@ typedef struct {
     StreamBufferHandle_t rx_stream;
     QueueHandle_t request_queue;
     at_event_queue_t *event_queue;
+#if defined(GD32H77X_AT_QUEUE_PSRAM) && (GD32H77X_AT_QUEUE_PSRAM == 1)
+    void *event_queue_storage;
+    bool event_queue_storage_psram;
+    gd32h77x_psram_pool_handle_t event_queue_psram_handle;
+#endif
     SemaphoreHandle_t caller_mutex;
     SemaphoreHandle_t result_ready;
     SemaphoreHandle_t event_progress;
@@ -84,6 +95,7 @@ typedef struct {
     at_parser_t parser;
     request_t request;
     at_result_t result;
+    uint8_t event_payload_staging[AT_EVENT_DATA_SLOT_SIZE];
     bool request_active;
     bool request_started;
     volatile uint32_t event_enqueued;
@@ -108,6 +120,40 @@ enum {
 
 static transport_t s_transport;
 static bool s_init_failed_with_live_worker;
+
+#if defined(GD32H77X_AT_QUEUE_PSRAM) && (GD32H77X_AT_QUEUE_PSRAM == 1)
+static bool event_queue_storage_verify(void *storage)
+{
+    uint8_t transmitted[37];
+    uint8_t received[sizeof(transmitted)] = {0};
+
+    for (size_t index = 0U; index < sizeof(transmitted); ++index) {
+        transmitted[index] = (uint8_t)(0x5aU ^ (index * 29U));
+    }
+    at_event_queue_copy_to_storage(storage, transmitted, sizeof(transmitted));
+    at_event_queue_copy_from_storage(received, storage, sizeof(received));
+    return memcmp(transmitted, received, sizeof(transmitted)) == 0;
+}
+#endif
+
+static void event_queue_release(void)
+{
+#if defined(GD32H77X_AT_QUEUE_PSRAM) && (GD32H77X_AT_QUEUE_PSRAM == 1)
+    if (s_transport.event_queue_storage_psram && s_transport.event_queue_storage) {
+        (void)gd32h77x_psram_pool_free(&s_transport.event_queue_psram_handle);
+    } else if (s_transport.event_queue_storage) {
+        vPortFree(s_transport.event_queue_storage);
+    }
+    s_transport.event_queue_storage = NULL;
+    s_transport.event_queue_storage_psram = false;
+    memset(&s_transport.event_queue_psram_handle, 0,
+           sizeof(s_transport.event_queue_psram_handle));
+#endif
+    if (s_transport.event_queue) {
+        vPortFree(s_transport.event_queue);
+        s_transport.event_queue = NULL;
+    }
+}
 
 static bool transmit_bytes(const uint8_t *bytes, size_t length, uint32_t deadline_ms, size_t *sent);
 
@@ -229,6 +275,10 @@ static void client_line(void *context, const char *line, size_t length)
         memcmp(line, "SEND OK", length) == 0) {
         s_transport.request.saw_send_ok = true;
     }
+    if (s_transport.request_active && length == sizeof("SEND BUSY") - 1U &&
+        memcmp(line, "SEND BUSY", length) == 0) {
+        s_transport.request.saw_send_busy = true;
+    }
     /* The AT BLE data-transport command terminates a successful payload
      * transfer with plain OK, unlike the socket CIPSEND family which emits
      * SEND OK followed by OK.  Keep that exception tied to this exact command
@@ -266,7 +316,7 @@ static void client_line(void *context, const char *line, size_t length)
         set_poison(ISR_FAULT_RX_OVERFLOW);
         return;
     }
-    memcpy(slot, line, length);
+    at_event_queue_copy_to_storage(slot, line, length);
     if (!enqueue_event(&event)) {
         at_event_queue_line_release(s_transport.event_queue, line_slot);
     }
@@ -311,7 +361,7 @@ static bool enqueue_data_event(at_event_kind_t kind, int remote_fd, uint8_t conn
                 set_poison(ISR_FAULT_RX_OVERFLOW);
                 return false;
             }
-            memcpy(slot, data + offset, chunk);
+            at_event_queue_copy_to_storage(slot, data + offset, chunk);
         }
         offset += chunk;
         event.final = final && offset == length;
@@ -496,25 +546,37 @@ static void client_close_v2(void *context, uint32_t con_id, int lwip_fd, uint32_
 
 static void dispatch_event(const at_queued_event_t *event)
 {
+    const void *payload = NULL;
+    if ((event->kind == AT_EVENT_LINE || event->kind == AT_EVENT_DATA ||
+         event->kind == AT_EVENT_BLE_DATA || event->kind == AT_EVENT_DATAGRAM) &&
+        event->length <= sizeof(s_transport.event_payload_staging)) {
+        const void *stored = event->kind == AT_EVENT_LINE
+                                 ? (const void *)at_event_queue_line(s_transport.event_queue, event->line_slot)
+                                 : (const void *)at_event_queue_data(s_transport.event_queue, event->data_slot);
+        if (stored) {
+            at_event_queue_copy_from_storage(s_transport.event_payload_staging, stored, event->length);
+            payload = s_transport.event_payload_staging;
+        }
+    }
     switch (event->kind) {
         case AT_EVENT_LINE:
             if (s_transport.events.line) {
                 s_transport.events.line(s_transport.event_context,
-                                        at_event_queue_line(s_transport.event_queue, event->line_slot),
+                                        (const char *)payload,
                                         event->length);
             }
             break;
         case AT_EVENT_DATA:
             if (s_transport.events.data) {
                 s_transport.events.data(s_transport.event_context, event->remote_fd,
-                                        at_event_queue_data(s_transport.event_queue, event->data_slot),
+                                        payload,
                                         event->length, event->final);
             }
             break;
         case AT_EVENT_BLE_DATA:
             if (s_transport.events.ble_data) {
                 s_transport.events.ble_data(s_transport.event_context, event->conn_id,
-                                            at_event_queue_data(s_transport.event_queue, event->data_slot),
+                                            payload,
                                             event->length, event->final);
             }
             break;
@@ -532,7 +594,7 @@ static void dispatch_event(const at_queued_event_t *event)
             if (s_transport.events.datagram) {
                 s_transport.events.datagram(s_transport.event_context, event->listener_fd, event->peer_ipv4,
                                             event->peer_port,
-                                            at_event_queue_data(s_transport.event_queue, event->data_slot),
+                                            payload,
                                             event->length, event->final);
             }
             break;
@@ -713,15 +775,16 @@ static void handle_client_result(void)
         if (!connection_timeout &&
             !at_uart_policy_payload_result(s_transport.request.payload_length, s_transport.request.prompt_seen,
                                               s_transport.request.payload_sent, s_transport.request.saw_send_ok,
+                                              s_transport.request.saw_send_busy,
                                               s_transport.request.saw_send_fail,
                                               result == AT_RESULT_OK)) {
-            AT_SUMMARY("payload result mismatch cmd=%.*s ok=%d prompt=%d sent=%d send_ok=%d send_fail=%d "
+            AT_SUMMARY("payload result mismatch cmd=%.*s ok=%d prompt=%d sent=%d send_ok=%d send_busy=%d send_fail=%d "
                           "reply=%.*s",
                           (int)s_transport.request.command_length, s_transport.request.command,
                           result == AT_RESULT_OK, s_transport.request.prompt_seen,
                           s_transport.request.payload_sent, s_transport.request.saw_send_ok,
-                          s_transport.request.saw_send_fail, (int)s_transport.request.reply_length,
-                          s_transport.request.reply);
+                          s_transport.request.saw_send_busy, s_transport.request.saw_send_fail,
+                          (int)s_transport.request.reply_length, s_transport.request.reply);
             rx_trace_dump("RX TRACE", (int)result);
             result = AT_RESULT_PROTOCOL;
             set_poison(ISR_FAULT_NOISE);
@@ -903,9 +966,7 @@ static void release_unstarted_primitives(void)
     if (s_transport.event_available) {
         vSemaphoreDelete(s_transport.event_available);
     }
-    if (s_transport.event_queue) {
-        vPortFree(s_transport.event_queue);
-    }
+    event_queue_release();
     if (s_transport.tasks_exited) {
         vSemaphoreDelete(s_transport.tasks_exited);
     }
@@ -942,8 +1003,45 @@ at_status_t at_session_init(const at_session_events_t *events, void *context)
         s_transport.event_queue = pvPortMalloc(sizeof(*s_transport.event_queue));
         if (s_transport.event_queue) {
             at_event_queue_init(s_transport.event_queue);
-            AT_SUMMARY("event queue pool bytes=%u free_heap=%u",
-                          (unsigned)sizeof(*s_transport.event_queue), (unsigned)xPortGetFreeHeapSize());
+#if defined(GD32H77X_AT_QUEUE_PSRAM) && (GD32H77X_AT_QUEUE_PSRAM == 1)
+            const char *storage_source = "psram";
+            if (gd32h77x_psram_pool_alloc(AT_EVENT_STORAGE_BYTES,
+                                          &s_transport.event_queue_psram_handle) ==
+                GD32H77X_STATUS_OK) {
+                s_transport.event_queue_storage = (void *)(uintptr_t)(
+                    GD32H77X_PSRAM_MAPPED_BASE +
+                    s_transport.event_queue_psram_handle.offset);
+                s_transport.event_queue_storage_psram = true;
+                if (!event_queue_storage_verify(s_transport.event_queue_storage)) {
+                    AT_SUMMARY("event queue PSRAM verify failed; using SRAM fallback");
+                    (void)gd32h77x_psram_pool_free(
+                        &s_transport.event_queue_psram_handle);
+                    s_transport.event_queue_storage = NULL;
+                    s_transport.event_queue_storage_psram = false;
+                    storage_source = "sram-verify-fallback";
+                    s_transport.event_queue_storage =
+                        pvPortMalloc(AT_EVENT_STORAGE_BYTES);
+                }
+            } else {
+                storage_source = "sram-alloc-fallback";
+                s_transport.event_queue_storage = pvPortMalloc(AT_EVENT_STORAGE_BYTES);
+            }
+            if (!s_transport.event_queue_storage ||
+                !at_event_queue_attach_storage(s_transport.event_queue,
+                                               s_transport.event_queue_storage,
+                                               AT_EVENT_STORAGE_BYTES)) {
+                event_queue_release();
+            } else {
+                AT_SUMMARY("event queue metadata=%u storage=%u source=%s free_heap=%u",
+                           (unsigned)sizeof(*s_transport.event_queue),
+                           (unsigned)AT_EVENT_STORAGE_BYTES, storage_source,
+                           (unsigned)xPortGetFreeHeapSize());
+            }
+#else
+            AT_SUMMARY("event queue pool bytes=%u source=sram free_heap=%u",
+                       (unsigned)sizeof(*s_transport.event_queue),
+                       (unsigned)xPortGetFreeHeapSize());
+#endif
         } else {
             AT_SUMMARY("event queue pool allocation failed bytes=%u",
                           (unsigned)sizeof(*s_transport.event_queue));

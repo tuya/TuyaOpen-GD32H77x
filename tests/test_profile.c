@@ -98,10 +98,11 @@ static void replies_payloads_and_tx_are_bounded(void)
     assert(!at_uart_policy_request_pending_expired(true, false, true, 1000U, 500U));
     assert(!at_uart_policy_request_pending_expired(true, false, false, 499U, 500U));
     assert(at_uart_policy_request_pending_expired(true, false, false, 500U, 500U));
-    assert(at_uart_policy_payload_result(8U, true, true, true, false, true));
-    assert(!at_uart_policy_payload_result(8U, true, false, true, false, true));
-    assert(!at_uart_policy_payload_result(8U, true, true, false, false, true));
-    assert(!at_uart_policy_payload_result(8U, true, true, true, true, true));
+    assert(at_uart_policy_payload_result(8U, true, true, true, false, false, true));
+    assert(at_uart_policy_payload_result(8U, true, true, false, true, false, true));
+    assert(!at_uart_policy_payload_result(8U, true, false, true, false, false, true));
+    assert(!at_uart_policy_payload_result(8U, true, true, false, false, false, true));
+    assert(!at_uart_policy_payload_result(8U, true, true, true, false, true, true));
     assert(at_uart_policy_payload_timeout_is_connection_level(8U, true, true, true));
     assert(!at_uart_policy_payload_timeout_is_connection_level(0U, true, true, true));
     assert(!at_uart_policy_payload_timeout_is_connection_level(8U, false, true, true));

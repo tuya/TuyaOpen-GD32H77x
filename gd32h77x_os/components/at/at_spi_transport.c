@@ -27,7 +27,7 @@
 #define AT_SPI_WORKER_PRIORITY (tskIDLE_PRIORITY + 6U)
 _Static_assert(AT_SPI_WORKER_PRIORITY < configMAX_PRIORITIES,
                "SPI AT worker priority must be a valid FreeRTOS priority");
-#define AT_SPI_POLL_DELAY_MS 2U
+#define AT_SPI_POLL_DELAY_MS 1U
 #define AT_SPI_BAD_FRAME_LIMIT 4U
 #define AT_SPI_DMA_TX_DONE 1U
 #define AT_SPI_DMA_RX_DONE 2U
@@ -59,6 +59,7 @@ typedef struct {
     TaskHandle_t worker;
     uint32_t rx_burst_high_water;
     uint8_t bad_frame_count;
+    uint16_t resync_bytes;
     at_spi_transport_diag_t diag;
     gd32h77x_dma_handle_t dma_tx;
     gd32h77x_dma_handle_t dma_rx;
@@ -205,12 +206,14 @@ static void spi_dma_complete(gd32h77x_dma_handle_t *handle,
     portYIELD_FROM_ISR(wake);
 }
 
-static bool spi_transfer_frame(const uint8_t tx[AT_SPI_FRAME_SIZE],
-                               uint8_t rx[AT_SPI_FRAME_SIZE])
+static bool spi_transfer_frame_len(const uint8_t *tx, uint8_t *rx, size_t length)
 {
     bool success = false;
     uint32_t notified;
     uint32_t completed = 0U;
+    if (tx == NULL || rx == NULL || length == 0U || length > AT_SPI_FRAME_SIZE) {
+        return false;
+    }
 #if !AT_SPI_CS_ONLY
     if (!wait_pin(AT_SPI_READY_PORT, AT_SPI_READY_PIN, SET,
                   AT_SPI_READY_TIMEOUT_MS)) {
@@ -220,9 +223,9 @@ static bool spi_transfer_frame(const uint8_t tx[AT_SPI_FRAME_SIZE],
         return false;
     }
 #else
-    /* Setup time is not a readiness promise: an unarmed/busy slave gives an
-     * invalid snapshot, which is retried without retiring stream bytes. */
-    vTaskDelay(pdMS_TO_TICKS(1U));
+    /* CS_ONLY has no READY signal. The worker's one-tick post-frame delay
+     * below is the slave arm window; adding a second delay here capped the
+     * link at roughly 40 KiB/s. */
 #endif
     if (!spi_master_suspend()) return false;
     if (gd32h77x_dma_claim(&s_spi.dma_tx, AT_SPI_DMA_TX_REQUEST,
@@ -239,7 +242,7 @@ static bool spi_transfer_frame(const uint8_t tx[AT_SPI_FRAME_SIZE],
     /* No other user owns the SPI worker's task notification. Drain a late
      * completion from the previous transfer before enabling either channel. */
     (void)xTaskNotifyWait(0U, UINT32_MAX, &notified, 0U);
-    memcpy(s_dma_tx, tx, sizeof(s_dma_tx));
+    memcpy(s_dma_tx, tx, length);
     if ((SCB->CCR & SCB_CCR_DC_Msk) != 0U) {
         SCB_CleanDCache_by_Addr((volatile void *)s_dma_tx, sizeof(s_dma_tx));
         SCB_CleanInvalidateDCache_by_Addr((volatile void *)s_dma_rx, sizeof(s_dma_rx));
@@ -252,14 +255,14 @@ static bool spi_transfer_frame(const uint8_t tx[AT_SPI_FRAME_SIZE],
     spi_word_access_disable(AT_SPI_PERIPH);
     spi_byte_access_enable(AT_SPI_PERIPH);
     spi_fifo_threshold_level_set(AT_SPI_PERIPH, SPI_FIFO_TH_01DATA);
-    spi_current_data_num_config(AT_SPI_PERIPH, AT_SPI_FRAME_SIZE);
+    spi_current_data_num_config(AT_SPI_PERIPH, (uint16_t)length);
     GD32H77X_DMA_SINGLE_CFG_T cfg = {
         .periph_addr = (uint32_t)&SPI_TDATA(AT_SPI_PERIPH),
         .memory_addr = (uint32_t)s_dma_tx,
         .memory_increment = true,
         .width = DMA_PERIPH_WIDTH_8BIT,
         .direction = DMA_MEMORY_TO_PERIPH,
-        .frames = AT_SPI_FRAME_SIZE,
+        .frames = (uint32_t)length,
         .priority = DMA_PRIORITY_HIGH,
     };
     if (gd32h77x_dma_single_config(&s_spi.dma_tx, &cfg) != GD32H77X_DMA_OK) goto cleanup;
@@ -307,6 +310,12 @@ cleanup:
         spi_disable(AT_SPI_PERIPH);
     }
     return success;
+}
+
+static bool spi_transfer_frame(const uint8_t tx[AT_SPI_FRAME_SIZE],
+                               uint8_t rx[AT_SPI_FRAME_SIZE])
+{
+    return spi_transfer_frame_len(tx, rx, AT_SPI_FRAME_SIZE);
 }
 
 static void spi_hw_disable(void)
@@ -486,6 +495,15 @@ static void process_received_frame(void)
 
     memcpy(s_spi.diag.last_rx_header, s_spi.rx_frame, sizeof(s_spi.diag.last_rx_header));
     if (!at_spi_frame_decode_checked(s_spi.rx_frame, &frame, s_spi.rx_payload, &validation)) {
+#if AT_SPI_CS_ONLY
+        if (s_spi.link.phase != AT_SPI_LINK_ESTABLISHED && s_spi.resync_bytes == 0U) {
+            const int start = at_spi_frame_find_valid_start(
+                s_spi.rx_frame, AT_SPI_FRAME_SIZE);
+            if (start > 0) {
+                s_spi.resync_bytes = (uint16_t)start;
+            }
+        }
+#endif
         record_invalid_frame(validation);
 #if !AT_SPI_CS_ONLY
         if (++s_spi.bad_frame_count >= AT_SPI_BAD_FRAME_LIMIT) {
@@ -569,6 +587,25 @@ static void spi_worker(void *argument)
             continue;
         }
 #endif
+        if (s_spi.resync_bytes != 0U) {
+            const size_t shift = s_spi.resync_bytes;
+            memset(s_spi.tx_frame, 0, shift);
+            spi_select(true);
+            const bool shifted = spi_transfer_frame_len(
+                s_spi.tx_frame, s_spi.rx_frame, shift);
+            spi_select(false);
+            if (shifted) {
+                s_spi.resync_bytes = 0U;
+                vTaskDelay(pdMS_TO_TICKS(AT_SPI_POLL_DELAY_MS));
+                continue;
+            }
+            if (s_spi.transaction_started) {
+                spi_gpio_and_peripheral_init();
+                s_spi.transaction_started = false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(AT_SPI_POLL_DELAY_MS));
+            continue;
+        }
         (void)stage_write_chunk();
         at_spi_link_build_frame(&s_spi.link, s_spi.tx_frame);
         spi_select(true);
@@ -602,7 +639,12 @@ static void spi_worker(void *argument)
             }
             vTaskDelay(pdMS_TO_TICKS(AT_SPI_POLL_DELAY_MS));
         }
+#if AT_SPI_CS_ONLY
+        /* The next CS edge must not arrive before the slave has re-armed. */
         vTaskDelay(pdMS_TO_TICKS(AT_SPI_POLL_DELAY_MS));
+#else
+        taskYIELD();
+#endif
     }
 }
 
@@ -725,6 +767,13 @@ static int spi_write(at_transport_t *transport, const uint8_t *data, size_t leng
 static void spi_suspend(at_transport_t *transport)
 {
     (void)transport;
+    /* at_session_recover() calls suspend() and then flush(); flush() also
+     * suspends. The second call must not wait for a worker-idle token that the
+     * first call already consumed, otherwise recovery deadlocks with SPI held
+     * suspended forever. */
+    if (s_spi.suspended) {
+        return;
+    }
     s_spi.suspended = true;
     while (s_spi.opened && !s_spi.worker_idle && s_spi.worker_idle_sem) {
         (void)xSemaphoreTake(s_spi.worker_idle_sem, portMAX_DELAY);

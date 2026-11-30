@@ -110,6 +110,7 @@ static void finish(at_client_t *client, at_result_t result)
         client->result_ready    = true;
         client->command_pending = false;
         client->saw_send_ok     = false;
+        client->saw_send_busy   = false;
         client->stale_ipd_ok_pending = false;
         client->plain_ok_payload = false;
         memset(client->command, 0, sizeof(client->command));
@@ -171,6 +172,7 @@ bool at_client_begin(at_client_t *client, const char *command, size_t length, bo
     client->command_pending     = true;
     client->result              = AT_RESULT_NONE;
     client->saw_send_ok         = false;
+    client->saw_send_busy       = false;
     client->stale_ipd_ok_pending = false;
     client->plain_ok_payload    = at_uart_policy_ble_payload_uses_plain_ok(command, length);
     return true;
@@ -222,6 +224,12 @@ void at_client_line(at_client_t *client, const char *line, size_t length)
     if (length == sizeof("SEND OK") - 1U && memcmp(line, "SEND OK", length) == 0) {
         client->saw_send_ok = true;
     }
+    if (length == sizeof("SEND BUSY") - 1U && memcmp(line, "SEND BUSY", length) == 0) {
+        /* The module accepted the command transaction but could not enqueue
+         * this payload. The following OK terminates the AT transaction; the
+         * socket layer sees SEND BUSY in the captured reply and retries. */
+        client->saw_send_busy = true;
+    }
     if (length == sizeof("SEND FAIL") - 1U && memcmp(line, "SEND FAIL", length) == 0) {
         /* The module rejected the payload (local-socket queue full) and
          * follows up with ERROR. Treat SEND FAIL as that terminal result so
@@ -249,7 +257,7 @@ void at_client_line(at_client_t *client, const char *line, size_t length)
         }
         return;
     }
-    if (client->stale_ipd_ok_pending && !client->saw_send_ok && length == 2U &&
+    if (client->stale_ipd_ok_pending && !client->saw_send_ok && !client->saw_send_busy && length == 2U &&
         memcmp(line, "OK", 2U) == 0) {
         /* The bare OK that trails a +IPD frame was overtaken by this command's
          * prompt and arrived late. It belongs to the IPD frame, not to the
@@ -422,6 +430,7 @@ bool at_client_resynchronize(at_client_t *client)
     client->suppress_ipd_ok = 0U;
     client->stale_ipd_ok_pending = 0U;
     client->saw_send_ok     = false;
+    client->saw_send_busy   = false;
     client->plain_ok_payload = false;
     return true;
 }

@@ -488,6 +488,8 @@ OPERATE_RET tkl_dvp_init(TUYA_DVP_CFG_T *dvp_cfg)
 
 OPERATE_RET tkl_dvp_deinit(void)
 {
+    OPERATE_RET rt = OPRT_OK;
+
     if (s_dvp.task == NULL) {
         return OPRT_OK;
     }
@@ -498,6 +500,21 @@ OPERATE_RET tkl_dvp_deinit(void)
         tal_system_sleep(1U);
     }
     __dvp_stop_hw();
+
+    /* A failed/incomplete capture leaves its frame checked out of the TDL
+     * pool. Return it through the normal post path before destroying the DVP
+     * session; tdl_camera_dev_close() has already marked the device closed, so
+     * the flow task will release it without invoking the application callback.
+     * This keeps camera switching usable with a single DMA frame buffer. */
+    if (s_dvp.frame != NULL && s_dvp.cfg.inter_cfg.post_cb != NULL) {
+        s_dvp.frame->is_frame_complete = 0U;
+        rt = s_dvp.cfg.inter_cfg.post_cb(
+            s_dvp.frame, s_dvp.cfg.inter_cfg.cb_param);
+        if (rt != OPRT_OK) {
+            PR_WARN("DVP pending frame release post failed: %d", rt);
+        }
+    }
+
     tal_thread_delete(s_dvp.task);
     s_dvp.task = NULL;
     s_dvp.frame = NULL;

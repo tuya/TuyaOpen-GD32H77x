@@ -134,6 +134,31 @@ static void ipd_trailer_does_not_complete_transaction(void)
     take_result(&client, AT_RESULT_OK);
 }
 
+static void send_busy_waits_for_following_ok(void)
+{
+    capture_t capture = {0};
+    const at_client_events_t events = {.line = event_line, .data = event_data};
+    at_client_t client;
+    at_client_init(&client, &events, &capture);
+    assert(at_client_set_wire_mode(&client, AT_WIRE_ATOMIC_IPD_TRAILER));
+    static const char command_text[] = "AT+CIPSEND=1,2048";
+    assert(at_client_begin(&client, command_text, sizeof(command_text) - 1U, true, 0U, 500U));
+
+    char command[AT_COMMAND_SIZE + 2U];
+    size_t command_length = 0U;
+    assert(at_client_take_command(&client, command, sizeof(command), &command_length));
+
+    /* A stale +IPD trailer must not consume the OK that follows SEND BUSY. */
+    at_client_data(&client, 3, (const uint8_t *)"rx", 2U, true);
+    at_client_prompt(&client);
+    assert(at_client_busy(&client));
+    at_client_line(&client, "SEND BUSY", 9U);
+    assert(at_client_busy(&client));
+    at_client_line(&client, "OK", 2U);
+    take_result(&client, AT_RESULT_OK);
+    assert(capture.lines == 2U);
+}
+
 static void ipd_trailer_overtaken_by_prompt_is_dropped(void)
 {
     capture_t                      capture = {0};
@@ -505,6 +530,7 @@ int main(void)
 {
     transaction_and_prompt();
     ipd_trailer_does_not_complete_transaction();
+    send_busy_waits_for_following_ok();
     ipd_trailer_overtaken_by_prompt_is_dropped();
     stale_trailer_does_not_break_plain_ok_payload();
     ipd_trailer_overtaken_by_send_ok_is_swallowed();

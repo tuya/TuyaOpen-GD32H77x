@@ -6,8 +6,6 @@
 
 #include <string.h>
 
-#define AT_SPI_MAGIC_0 0xA7U
-#define AT_SPI_MAGIC_1 0x5CU
 #define AT_SPI_HEADER_CRC_OFFSET 14U
 #define AT_SPI_PAYLOAD_CRC_OFFSET 12U
 
@@ -151,8 +149,8 @@ bool at_spi_frame_encode(uint8_t output[AT_SPI_FRAME_SIZE],
     }
 
     memset(output, 0, AT_SPI_FRAME_SIZE);
-    output[0] = AT_SPI_MAGIC_0;
-    output[1] = AT_SPI_MAGIC_1;
+    output[0] = AT_SPI_MAGIC_BYTE_0;
+    output[1] = AT_SPI_MAGIC_BYTE_1;
     output[2] = AT_SPI_PROTOCOL_VERSION;
     output[3] = frame->flags;
     put_u16_le(&output[4], frame->seq);
@@ -172,7 +170,7 @@ static at_spi_frame_validation_t validate_frame(const uint8_t input[AT_SPI_FRAME
 {
     uint16_t length;
 
-    if (input[0] != AT_SPI_MAGIC_0 || input[1] != AT_SPI_MAGIC_1) {
+    if (input[0] != AT_SPI_MAGIC_BYTE_0 || input[1] != AT_SPI_MAGIC_BYTE_1) {
         return AT_SPI_FRAME_INVALID_MAGIC;
     }
     if (input[2] != AT_SPI_PROTOCOL_VERSION) return AT_SPI_FRAME_INVALID_VERSION;
@@ -232,4 +230,27 @@ bool at_spi_frame_decode(const uint8_t input[AT_SPI_FRAME_SIZE],
                          uint8_t payload[AT_SPI_PAYLOAD_SIZE])
 {
     return at_spi_frame_decode_checked(input, frame, payload, NULL);
+}
+
+int at_spi_frame_find_valid_start(const uint8_t *input, size_t size)
+{
+    if (input == NULL || size < AT_SPI_HEADER_SIZE) {
+        return -1;
+    }
+    for (size_t offset = 0U; offset + AT_SPI_HEADER_SIZE <= size; ++offset) {
+        const uint8_t *candidate = &input[offset];
+        if (candidate[0] != AT_SPI_MAGIC_BYTE_0 ||
+            candidate[1] != AT_SPI_MAGIC_BYTE_1 ||
+            candidate[2] != AT_SPI_PROTOCOL_VERSION ||
+            (candidate[3] & (uint8_t)~(AT_SPI_FLAG_HELLO | AT_SPI_FLAG_HELLO_ACK)) != 0U ||
+            candidate[3] == (AT_SPI_FLAG_HELLO | AT_SPI_FLAG_HELLO_ACK) ||
+            candidate[10] != 0U || candidate[11] != 0U) {
+            continue;
+        }
+        if (get_u16_le(&candidate[AT_SPI_HEADER_CRC_OFFSET]) ==
+            at_spi_crc16_ccitt_false(candidate, AT_SPI_HEADER_CRC_OFFSET)) {
+            return (int)offset;
+        }
+    }
+    return -1;
 }

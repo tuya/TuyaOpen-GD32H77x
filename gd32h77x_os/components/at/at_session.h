@@ -16,7 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AT_SESSION_MAX_PAYLOAD 2048U
+#define AT_SESSION_MAX_PAYLOAD 4096U
 #define AT_SESSION_REPLY_CAPACITY 2048U
 
 typedef struct {

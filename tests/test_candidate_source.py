@@ -332,12 +332,12 @@ int main(void) {
 
     char *cap_argv[] = {"AT+TY553XCAP?"};
     at_ty553x_cap(1, cap_argv);
-    static const char cap_expected[] = "+TY553XCAP:3,ATOMIC_IPD,MULTI_SERVER,TCP_ACCEPT2,CLOSE_EVENT,CLOSE_ACK,GEN32,STATE_QUERY,UDP_SEND_ID=6,MAX_SEND=2048,MAX_CLIENTS=6,MAX_SERVERS=4\r\nOK\r\n";
+    static const char cap_expected[] = "+TY553XCAP:3,ATOMIC_IPD,MULTI_SERVER,TCP_ACCEPT2,CLOSE_EVENT,CLOSE_ACK,GEN32,STATE_QUERY,UDP_SEND_ID=6,MAX_SEND=4096,MAX_CLIENTS=6,MAX_SERVERS=4\r\nOK\r\n";
     assert(sent_len == (int)sizeof(cap_expected) - 1);
     assert(memcmp(sent, cap_expected, sizeof(cap_expected) - 1U) == 0);
 
     AT_RSP_START(128);
-    AT_RSP("+TY553XCAP:3,ATOMIC_IPD,MULTI_SERVER,TCP_ACCEPT2,CLOSE_EVENT,CLOSE_ACK,GEN32,STATE_QUERY,UDP_SEND_ID=6,MAX_SEND=2048,MAX_CLIENTS=6,MAX_SERVERS=4\r\n");
+    AT_RSP("+TY553XCAP:3,ATOMIC_IPD,MULTI_SERVER,TCP_ACCEPT2,CLOSE_EVENT,CLOSE_ACK,GEN32,STATE_QUERY,UDP_SEND_ID=6,MAX_SEND=4096,MAX_CLIENTS=6,MAX_SERVERS=4\r\n");
     AT_RSP_OK();
     assert(sent_len == 7 && memcmp(sent, "ERROR\r\n", 7) == 0);
 

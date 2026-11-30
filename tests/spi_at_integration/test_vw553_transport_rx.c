@@ -12,8 +12,10 @@ static uint32_t fake_ms;
 static FlagStatus fake_cs, fake_dma;
 static unsigned ready_configured;
 static uint32_t last_nss;
-static bool extra_clock;
 static uint32_t fake_af[6];
+static unsigned dma_init_calls;
+static uint32_t dma_circular[2];
+static uint32_t dma_numbers[2];
 
 uint32_t sys_current_time_get(void) { return fake_ms++; }
 void sys_ms_sleep(uint32_t ms) { (void)ms; }
@@ -58,14 +60,21 @@ void spi_nss_internal_low(void) {}
 void spi_enable(void) {}
 void spi_disable(void) {}
 FlagStatus spi_flag_get(uint32_t x)
-{ return x == SPI_FLAG_TBE || (extra_clock && x == SPI_FLAG_RBNE) ? SET : RESET; }
+{ return x == SPI_FLAG_TBE ? SET : RESET; }
 void spi_rx_flush(void) {}
 void spi_crc_error_clear(void) {}
 void spi_dma_enable(uint32_t x) { (void)x; }
 void spi_dma_disable(uint32_t x) { (void)x; }
 void dma_deinit(uint32_t x) { (void)x; }
 void dma_single_data_mode_init(uint32_t x, dma_single_data_parameter_struct *p)
-{ (void)x; (void)p; }
+{
+    (void)x;
+    if (dma_init_calls < 2U) {
+        dma_circular[dma_init_calls] = p->circular_mode;
+        dma_numbers[dma_init_calls] = p->number;
+    }
+    ++dma_init_calls;
+}
 void dma_single_data_para_struct_init(dma_single_data_parameter_struct *p)
 { memset(p, 0, sizeof(*p)); }
 void dma_channel_subperipheral_select(uint32_t a, uint32_t b) { (void)a; (void)b; }
@@ -78,6 +87,9 @@ void dma_transfer_number_config(uint32_t a, uint32_t b) { (void)a; (void)b; }
 void dma_memory_address_generation_config(uint32_t a, uint32_t b) { (void)a; (void)b; }
 void dma_channel_enable(uint32_t x) { (void)x; }
 FlagStatus dma_flag_get(uint32_t a, uint32_t b) { (void)a; (void)b; return fake_dma; }
+void dma_interrupt_flag_clear(uint32_t a, uint32_t b) { (void)a; (void)b; }
+FlagStatus dma_interrupt_flag_get(uint32_t a, uint32_t b)
+{ (void)a; (void)b; return fake_dma; }
 
 int main(void)
 {
@@ -85,24 +97,15 @@ int main(void)
     gateway_spi_gpio_init();
     gateway_spi_hw_init();
     assert(ready_configured == 0 && last_nss == SPI_NSS_HARD);
+    assert(dma_init_calls == 2U);
+    assert(dma_circular[0] == DMA_CIRCULAR_MODE_ENABLE);
+    assert(dma_circular[1] == DMA_CIRCULAR_MODE_ENABLE);
+    assert(dma_numbers[0] == GW_SPI_DMA_BYTES);
+    assert(dma_numbers[1] == GW_SPI_DMA_BYTES);
 #if defined(VW553_GATEWAY_SPI_DESK_BUDDY_PINS) && VW553_GATEWAY_SPI_DESK_BUDDY_PINS
     assert(fake_af[4] == GPIO_AF_2 && fake_af[5] == GPIO_AF_4);
     assert(fake_af[2] == GPIO_AF_5 && fake_af[3] == GPIO_AF_5);
 #endif
-    /* Early CS release discards a partial transaction, without waiting for
-     * the next CS or combining bytes across two windows. */
-    fake_cs = SET; fake_dma = RESET; fake_ms = 0;
-    assert(wait_dma_complete(20) == -1 && fake_ms < 20);
-    /* DMA already completed before the worker observed CS: accept it. */
-    fake_dma = SET;
-    assert(wait_dma_complete(20) == 0);
-    /* A selected but stuck master is bounded by the same DMA deadline. */
-    fake_cs = RESET; fake_dma = RESET; fake_ms = 0;
-    assert(wait_dma_complete(20) == -1 && fake_ms >= 20);
-    assert(cs_window_clean());
-    extra_clock = true;
-    assert(!cs_window_clean());
-    extra_clock = false;
 #endif
     uint8_t target[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     const uint8_t binary[] = {0, 'A', 0, 0x7E, 0xFF};

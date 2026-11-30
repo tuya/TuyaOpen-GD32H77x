@@ -47,6 +47,12 @@ static void check_codecs(void)
     assert(at_spi_frame_decode(v_frame, &h_out, decoded));
     assert(h_out.flags == h_in.flags && h_out.seq == h_in.seq && h_out.ack == h_in.ack);
     assert(h_out.length == h_in.length && memcmp(decoded, payload, sizeof(payload)) == 0);
+    assert(at_spi_frame_find_valid_start(h_frame, sizeof(h_frame)) == 0);
+    uint8_t shifted[AT_SPI_FRAME_SIZE] = {0};
+    memcpy(&shifted[3], h_frame, sizeof(h_frame) - 3U);
+    assert(at_spi_frame_find_valid_start(shifted, sizeof(shifted)) == 3);
+    memset(shifted, 0, sizeof(shifted));
+    assert(at_spi_frame_find_valid_start(shifted, sizeof(shifted)) < 0);
 
     /* A valid-CRC snapshot from the opposite CS/READY protocol is rejected. */
     v_frame[2] = AT_SPI_PROTOCOL_VERSION == 1U ? 2U : 1U;

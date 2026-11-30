@@ -26,6 +26,8 @@
 #define AT_SOFT_RESET_TIMEOUT_MS 3000U
 #define AT_PROBE_TIMEOUT_MS 1000U
 #define AT_READY_SETTLE_MS 250U
+#define AT_MODULE_BOOT_PROBE_TIMEOUT_MS 5000U
+#define AT_MODULE_BOOT_PROBE_RETRY_MS 100U
 
 typedef struct {
     at_device_event_handler_t handler;
@@ -48,6 +50,7 @@ static bool s_module_initialized;
 static bool s_module_initialization_failed;
 static volatile bool s_module_reset_active;
 static volatile bool s_ready_observed;
+static bool s_boot_probe_done;
 
 static uint32_t device_now_ms(void)
 {
@@ -545,6 +548,34 @@ at_status_t at_device_negotiate(uint32_t timeout_ms)
     if (s_isp_mode) return AT_STATUS_NOT_READY;
     at_status_t status = at_device_init();
     if (status != AT_STATUS_OK) return status;
+
+    bool probe_for_boot = false;
+    taskENTER_CRITICAL();
+    if (!s_boot_probe_done) {
+        probe_for_boot = true;
+    }
+    taskEXIT_CRITICAL();
+    if (probe_for_boot) {
+        /* H779 and VW553 may leave reset together, while VW553 emits READY
+         * before PHY/BLE are fully available. Poll liveness instead of paying a
+         * fixed delay on every boot; a host-only reset proceeds immediately. */
+        const uint32_t start = device_now_ms();
+        bool ready = false;
+        while ((uint32_t)(device_now_ms() - start) < AT_MODULE_BOOT_PROBE_TIMEOUT_MS) {
+            if (probe_module_once()) {
+                ready = true;
+                break;
+            }
+            if (at_session_is_poisoned()) (void)recover_transport_when_idle();
+            vTaskDelay(pdMS_TO_TICKS(AT_MODULE_BOOT_PROBE_RETRY_MS));
+        }
+        taskENTER_CRITICAL();
+        s_boot_probe_done = true;
+        taskEXIT_CRITICAL();
+        AT_SUMMARY("module ready poll result=%d elapsed=%ums", ready ? 1 : 0,
+                   (unsigned)(device_now_ms() - start));
+    }
+
     status = ensure_module_startup_reset();
     if (status != AT_STATUS_OK) return status;
     status = at_session_negotiate(timeout_ms);

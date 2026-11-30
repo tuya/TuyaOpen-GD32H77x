@@ -23,6 +23,11 @@ if(EXISTS "${VW553_TCP_OPTIONS_DIR}/gateway_tcp_options.c")
     target_compile_definitions(test_vw553_tcp_option_masks PRIVATE
         GATEWAY_TCP_OPTIONS_SOURCE="${VW553_TCP_OPTIONS_DIR}/gateway_tcp_options.c")
     add_test(NAME vw553_tcp_option_masks COMMAND test_vw553_tcp_option_masks)
+    add_executable(test_vw553_tx_queue
+        "${VW553_TCP_OPTIONS_DIR}/tests/test_gateway_tx_queue.c"
+        "${VW553_TCP_OPTIONS_DIR}/gateway_tx_queue.c")
+    target_include_directories(test_vw553_tx_queue PRIVATE "${VW553_TCP_OPTIONS_DIR}")
+    add_test(NAME vw553_tx_queue_pressure COMMAND test_vw553_tx_queue)
 endif()
 if(TOS_PYTHON)
     set(GD32H77X_TEST_PYTHON "${TOS_PYTHON}")
@@ -95,6 +100,12 @@ add_executable(test_event_queue test_event_queue.c
     ../gd32h77x_os/components/at/at_profile.c)
 target_include_directories(test_event_queue PRIVATE ${GD32H77X_AT_ROOT})
 add_test(NAME at_event_queue_stress COMMAND test_event_queue)
+
+add_executable(test_event_queue_storage test_event_queue_storage.c
+    ../gd32h77x_os/components/at/at_event_queue.c)
+target_include_directories(test_event_queue_storage PRIVATE ${GD32H77X_AT_ROOT})
+target_compile_definitions(test_event_queue_storage PRIVATE GD32H77X_AT_QUEUE_PSRAM=1)
+add_test(NAME at_event_queue_external_storage COMMAND test_event_queue_storage)
 
 add_executable(test_socket test_socket.c
     ../gd32h77x_os/components/at/at_socket.c)

@@ -1,6 +1,7 @@
 #include "at_socket.h"
 #include "FreeRTOS.h"
 #include "semphr.h"
+#include "task.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -24,7 +25,7 @@ _Static_assert(_Generic(&at_socket_recvfrom,
     "socket byte counts must use int, never an error enum");
 
 typedef struct { unsigned count; bool mutex; } sem_t;
-static sem_t semaphores[2];
+static sem_t semaphores[4];
 static unsigned sem_index;
 static unsigned now_ms;
 static size_t fake_allocations;
@@ -70,6 +71,7 @@ static unsigned reject_cipstart_state;
 static bool cipstart_timeout;
 static bool cipsend_timeout;
 static bool cipsend_terminal_error;
+static unsigned cipsend_busy_remaining;
 static bool fail_state_query;
 static bool remote_retired;
 static int remote_id, remote_fd;
@@ -94,6 +96,15 @@ static unsigned cipmux_set_count;
 
 TickType_t xTaskGetTickCount(void) { return now_ms; }
 void vTaskDelay(TickType_t ticks) { now_ms += ticks; }
+BaseType_t xTaskCreate(TaskFunction_t task, const char *name, uint32_t stack_depth,
+                       void *argument, unsigned priority, TaskHandle_t *created)
+{
+    (void)task; (void)name; (void)stack_depth; (void)argument; (void)priority;
+    if (created) *created = (TaskHandle_t)1;
+    return pdPASS;
+}
+
+void at_socket_test_stream_tx_drain(void);
 
 at_status_t at_device_subscribe(at_device_event_handler_t cb, void *ctx)
 { (void)ctx; event_handler = cb; return AT_STATUS_OK; }
@@ -222,6 +233,11 @@ at_status_t at_device_execute(const at_request_t *request, at_result_t *result)
     }
     if (!strncmp(last_command, "AT+CIPSEND=", 11)) {
         ++send_count;
+        if (cipsend_busy_remaining != 0U) {
+            --cipsend_busy_remaining;
+            reply_set(request, "SEND BUSY\r\nOK\r\n");
+            return AT_STATUS_OK;
+        }
         if (cipsend_terminal_error) {
             cipsend_terminal_error = false;
             reply_set(request, "SEND FAIL\r\nERROR\r\n");
@@ -327,7 +343,7 @@ int main(void)
     assert(at_socket_init() == AT_STATUS_OK);
     assert(cipmux_query_count == 1U);
     assert(cipmux_set_count == 0U);
-    assert(strcmp(last_command, "AT+CIPMUX?") == 0);
+    assert(strcmp(last_command, "AT+TY553XSERVER?") == 0);
     unsigned select_start = now_ms;
     assert(at_socket_select(1, NULL, NULL, NULL, 10000000U) == 0);
     assert(now_ms - select_start <= 11000U);
@@ -394,7 +410,31 @@ int main(void)
     }
     uint8_t large_tx[3000]; memset(large_tx, 0xa5, sizeof(large_tx)); unsigned before_large_send = send_count;
     assert(at_socket_send(tcp, large_tx, sizeof(large_tx)) == (int)sizeof(large_tx));
+    assert(send_count == before_large_send);
+    memset(large_tx, 0, sizeof(large_tx));
+    at_socket_test_stream_tx_drain();
     assert(send_count == before_large_send + 2U && last_payload_len == 952U);
+    assert(last_payload[0] == 0xa5U);
+
+    /* The async stream queue is bounded by both job count and bytes. Full
+     * queues must report transient backpressure without entering CIPSEND. */
+    uint8_t queued_2k[2048]; memset(queued_2k, 0x6d, sizeof(queued_2k));
+    unsigned queue_depth_start = send_count;
+    for (unsigned i = 0U; i < 12U; ++i)
+        assert(at_socket_send(tcp, queued_2k, sizeof(queued_2k)) == (int)sizeof(queued_2k));
+    assert(at_socket_send(tcp, queued_2k, sizeof(queued_2k)) == AT_SOCKET_ERRNO_AGAIN);
+    assert(send_count == queue_depth_start);
+    at_socket_test_stream_tx_drain();
+    assert(send_count == queue_depth_start + 12U);
+
+    uint8_t queued_3k[3000]; memset(queued_3k, 0x7e, sizeof(queued_3k));
+    unsigned queue_bytes_start = send_count;
+    for (unsigned i = 0U; i < 10U; ++i)
+        assert(at_socket_send(tcp, queued_3k, sizeof(queued_3k)) == (int)sizeof(queued_3k));
+    assert(at_socket_send(tcp, queued_3k, sizeof(queued_3k)) == AT_SOCKET_ERRNO_AGAIN);
+    assert(send_count == queue_bytes_start);
+    at_socket_test_stream_tx_drain();
+    assert(send_count == queue_bytes_start + 20U);
     assert(at_socket_getpeername(tcp, &(uint32_t){0}, &(uint16_t){0}) == AT_STATUS_OK);
 
     /* A second outbound socket must coexist with the first one. */
@@ -417,7 +457,12 @@ int main(void)
     memset(received, 0, sizeof(received));
     assert(at_socket_recv(tcp2, received, sizeof(received)) == (int)(sizeof(socket1_rx) - 1U));
     assert(!memcmp(received, socket1_rx, sizeof(socket1_rx) - 1U));
+    unsigned cancel_start = send_count;
+    assert(at_socket_send(tcp2, queued_2k, sizeof(queued_2k)) == (int)sizeof(queued_2k));
+    assert(at_socket_send(tcp2, queued_2k, sizeof(queued_2k)) == (int)sizeof(queued_2k));
     assert(at_socket_close(tcp2) == AT_SOCKET_ERRNO_NONE);
+    at_socket_test_stream_tx_drain();
+    assert(send_count == cancel_start);
     assert(strcmp(last_command, "AT+CIPCLOSE=1") == 0 || strcmp(last_command, "AT+CIPSTATE?") == 0);
 
     assert(at_socket_close(tcp) == AT_SOCKET_ERRNO_NONE);
@@ -645,6 +690,48 @@ int main(void)
     assert(at_socket_send(terminal, "again", 5U) == AT_SOCKET_ERRNO_NOT_CONNECTED);
     assert(send_count == terminal_sends + 1U);
     assert(at_socket_close(terminal) == AT_SOCKET_ERRNO_NONE);
+
+    /* A terminal async CIPSEND failure invalidates the socket and releases
+     * every older queued audio frame instead of putting them on the wire. */
+    int async_terminal = at_socket_create(AT_SOCKET_TYPE_STREAM);
+    assert(async_terminal == (int)AT_SOCKET_FD_BASE);
+    assert(at_socket_bind(async_terminal, UINT32_C(0xC0A80128), 0U) == AT_SOCKET_ERRNO_NONE);
+    assert(at_socket_connect(async_terminal, UINT32_C(0xC0000209), 9000) == AT_SOCKET_ERRNO_NONE);
+    assert(at_socket_send(async_terminal, queued_2k, sizeof(queued_2k)) == (int)sizeof(queued_2k));
+    assert(at_socket_send(async_terminal, queued_2k, sizeof(queued_2k)) == (int)sizeof(queued_2k));
+    unsigned async_terminal_sends = send_count;
+    cipsend_terminal_error = true;
+    at_socket_test_stream_tx_drain();
+    assert(send_count == async_terminal_sends + 1U);
+    assert(at_socket_send(async_terminal, queued_2k, sizeof(queued_2k)) == AT_SOCKET_ERRNO_NOT_CONNECTED);
+    assert(at_socket_close(async_terminal) == AT_SOCKET_ERRNO_NONE);
+
+    /* A busy enqueue is transient: retry the same payload without failing the
+     * logical connection or poisoning the AT transport. */
+    int busy = at_socket_create(AT_SOCKET_TYPE_STREAM);
+    assert(busy == (int)AT_SOCKET_FD_BASE);
+    assert(at_socket_bind(busy, UINT32_C(0xC0A80128), 0U) == AT_SOCKET_ERRNO_NONE);
+    assert(at_socket_connect(busy, UINT32_C(0xC0000209), 9000) == AT_SOCKET_ERRNO_NONE);
+    unsigned busy_sends = send_count;
+    cipsend_busy_remaining = 2U;
+    assert(at_socket_send(busy, "busy", 4U) == 4);
+    assert(send_count == busy_sends + 3U);
+    assert(cipsend_busy_remaining == 0U);
+    assert(at_socket_close(busy) == AT_SOCKET_ERRNO_NONE);
+
+    /* A non-blocking stream reports backpressure immediately instead of
+     * spinning on SEND BUSY inside the transport. */
+    int busy_nonblock = at_socket_create(AT_SOCKET_TYPE_STREAM);
+    assert(busy_nonblock == (int)AT_SOCKET_FD_BASE);
+    assert(at_socket_bind(busy_nonblock, UINT32_C(0xC0A80128), 0U) == AT_SOCKET_ERRNO_NONE);
+    assert(at_socket_connect(busy_nonblock, UINT32_C(0xC0000209), 9000) == AT_SOCKET_ERRNO_NONE);
+    assert(at_socket_set_block(busy_nonblock, false) == AT_STATUS_OK);
+    unsigned nonblock_sends = send_count;
+    cipsend_busy_remaining = 1U;
+    assert(at_socket_send(busy_nonblock, "busy", 4U) == AT_SOCKET_ERRNO_AGAIN);
+    assert(send_count == nonblock_sends + 1U);
+    assert(cipsend_busy_remaining == 0U);
+    assert(at_socket_close(busy_nonblock) == AT_SOCKET_ERRNO_NONE);
 
     /* A completed CIPSEND whose final response is lost must not poison the
      * transport or leak the logical descriptor across repeated reconnects. */

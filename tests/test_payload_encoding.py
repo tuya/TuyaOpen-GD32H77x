@@ -22,7 +22,7 @@ FORBIDDEN = re.compile(r'AT_RSP\(\s*"%c"')
 REQUIRED_TCP = [
     "cip_send_ipd_atomic(ipd_header, rx_buf, (uint32_t)recv_sz);",
     "at_hw_send_frame(fragments, (uint32_t)(sizeof(fragments) / sizeof(fragments[0])));",
-    "sys_memcpy(rsp_buf + rsp_buf_idx, p_item->data, p_item->data_len);",
+    "sys_memcpy(rsp_buf + rsp_buf_idx, p_item->data, take);",
 ]
 REQUIRED_BLE = [
     "ble_datatrans_srv_tx(conn_idx, tx_buf, cur_cnt)",
