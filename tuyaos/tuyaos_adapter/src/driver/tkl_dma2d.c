@@ -93,6 +93,9 @@ static OPERATE_RET __dma2d_format_get(TUYA_FRAME_FMT_E type,
                 /* IPA has no YUV422 destination pixel format. */
                 return OPRT_NOT_SUPPORTED;
             }
+            if (yuv_order != TUYA_YUV422_UYVY && yuv_order != TUYA_YUV422_YUYV) {
+                return OPRT_INVALID_PARM;
+            }
             format->ppf = (yuv_order == TUYA_YUV422_YUYV) ?
                           FOREGROUND_PPF_YUYV422_1P : FOREGROUND_PPF_UYVY422_1P;
             format->dpf = 0U;
@@ -121,6 +124,7 @@ static bool __dma2d_addressable(const TKL_DMA2D_FRAME_INFO_T *frame,
 static OPERATE_RET __dma2d_config_prepare(const TKL_DMA2D_FRAME_INFO_T *src,
                                           const TKL_DMA2D_FRAME_INFO_T *dst,
                                           bool convert,
+                                          TUYA_YUV422_ORDER_E yuv_order,
                                           GD32H77X_DMA2D_CONFIG *cfg)
 {
     GD32H77X_DMA2D_FORMAT src_format = {0};
@@ -146,11 +150,11 @@ static OPERATE_RET __dma2d_config_prepare(const TKL_DMA2D_FRAME_INFO_T *src,
         return OPRT_INVALID_PARM;
     }
 
-    rt = __dma2d_format_get(src->type, src->yuv_order, false, &src_format);
+    rt = __dma2d_format_get(src->type, yuv_order, false, &src_format);
     if (rt != OPRT_OK) {
         return rt;
     }
-    rt = __dma2d_format_get(dst->type, dst->yuv_order, true, &dst_format);
+    rt = __dma2d_format_get(dst->type, yuv_order, true, &dst_format);
     if (rt != OPRT_OK) {
         return rt;
     }
@@ -291,13 +295,14 @@ static void __dma2d_hw_configure(const GD32H77X_DMA2D_CONFIG *cfg)
 
 static OPERATE_RET __dma2d_start(const TKL_DMA2D_FRAME_INFO_T *src,
                                  const TKL_DMA2D_FRAME_INFO_T *dst,
-                                 bool convert)
+                                 bool convert,
+                                 TUYA_YUV422_ORDER_E yuv_order)
 {
     GD32H77X_DMA2D_CONFIG cfg;
     uint32_t irq_mask;
     OPERATE_RET rt;
 
-    rt = __dma2d_config_prepare(src, dst, convert, &cfg);
+    rt = __dma2d_config_prepare(src, dst, convert, yuv_order, &cfg);
     if (rt != OPRT_OK) {
         return rt;
     }
@@ -424,14 +429,22 @@ OPERATE_RET tkl_dma2d_deinit(void)
     return OPRT_OK;
 }
 
-OPERATE_RET tkl_dma2d_convert(TKL_DMA2D_FRAME_INFO_T *src,
-                              TKL_DMA2D_FRAME_INFO_T *dst)
+OPERATE_RET tkl_dma2d_convert_yuv422(TKL_DMA2D_FRAME_INFO_T *src,
+                                     TKL_DMA2D_FRAME_INFO_T *dst,
+                                     TUYA_YUV422_ORDER_E yuv_order)
 {
     if (src == NULL || dst == NULL) {
         return OPRT_INVALID_PARM;
     }
 
-    return __dma2d_start(src, dst, src->type != dst->type);
+    return __dma2d_start(src, dst, src->type != dst->type, yuv_order);
+}
+
+OPERATE_RET tkl_dma2d_convert(TKL_DMA2D_FRAME_INFO_T *src,
+                              TKL_DMA2D_FRAME_INFO_T *dst)
+{
+    /* Historical contract: a packed YUV422 source is assumed to be UYVY. */
+    return tkl_dma2d_convert_yuv422(src, dst, TUYA_YUV422_UYVY);
 }
 
 OPERATE_RET tkl_dma2d_memcpy(TKL_DMA2D_FRAME_INFO_T *src,
@@ -441,5 +454,5 @@ OPERATE_RET tkl_dma2d_memcpy(TKL_DMA2D_FRAME_INFO_T *src,
         return OPRT_INVALID_PARM;
     }
 
-    return __dma2d_start(src, dst, src->type != dst->type);
+    return __dma2d_start(src, dst, src->type != dst->type, TUYA_YUV422_UYVY);
 }

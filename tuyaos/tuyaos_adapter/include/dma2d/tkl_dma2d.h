@@ -38,10 +38,9 @@ typedef struct {
     TKL_DMA2D_POINT_T  axis;        // [in]     : block offset inside the frame buffer
     uint16_t           width_cp;    // [in]     : block width to copy  (0 => whole frame)
     uint16_t           height_cp;   // [in]     : block height to copy (0 => whole frame)
-    TUYA_YUV422_ORDER_E yuv_order;  // [in]     : packed YUV422 byte order
 } TKL_DMA2D_FRAME_INFO_T;
 
-#define TKL_DMA2D_HAS_YUV422_ORDER 1
+#define TKL_DMA2D_HAS_CONVERT_YUV422 1
 
 typedef void (*TUYA_DMA2D_IRQ_CB)(TUYA_DMA2D_IRQ_E type, void *args);
 
@@ -83,6 +82,24 @@ OPERATE_RET tkl_dma2d_deinit(void);
  * @return OPRT_OK on success. Others on error, please refer to tuya_error_code.h
  */
 OPERATE_RET tkl_dma2d_convert(TKL_DMA2D_FRAME_INFO_T *src, TKL_DMA2D_FRAME_INFO_T *dst);
+
+/**
+ * @brief pixel-format converting 2D copy with an explicit YUV422 byte order
+ *
+ * @param[in]     src       : source frame description
+ * @param[in/out] dst       : destination frame description
+ * @param[in]     yuv_order : byte order of a packed YUV422 source buffer
+ *
+ * @note Identical to tkl_dma2d_convert() except that the source YUV422 byte
+ *       order is given explicitly instead of assumed.
+ * @note Only the source frame can be YUV422; the destination has no order.
+ * @note Asynchronous, see tkl_dma2d_convert().
+ *
+ * @return OPRT_OK on success. Others on error, please refer to tuya_error_code.h
+ */
+OPERATE_RET tkl_dma2d_convert_yuv422(TKL_DMA2D_FRAME_INFO_T *src,
+                                     TKL_DMA2D_FRAME_INFO_T *dst,
+                                     TUYA_YUV422_ORDER_E yuv_order);
 
 /**
  * @brief same-format hardware 2D block copy (blit)
