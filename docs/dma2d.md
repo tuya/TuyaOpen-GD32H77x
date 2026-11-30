@@ -13,12 +13,17 @@ TKL 使用公共 `tkl_dma2d` 接口，底层由 `tuyaos_adapter/src/driver/tkl_d
 | RGB888 | RGB565 | 格式转换 |
 | UYVY422 | RGB565 | YCbCr 格式转换 |
 | UYVY422 | RGB888 | YCbCr 格式转换 |
+| YUYV422 | RGB565 | YCbCr 格式转换（显式字节序） |
+| YUYV422 | RGB888 | YCbCr 格式转换（显式字节序） |
 
 IPA 没有 YUV422 目标格式，因此以 `TUYA_FRAME_FMT_YUV422` 为目标的
 `convert` / `memcpy` 返回 `OPRT_NOT_SUPPORTED`，不会回退到 CPU 拷贝。
 
-`TUYA_FRAME_FMT_YUV422` 在 H77X 上按公共相机默认的 packed UYVY 解释，并使用
-YCbCr（128 为中心）转换参数。
+`TUYA_FRAME_FMT_YUV422` 只表示 packed YUV422，字节序由调用方显式给出：
+`tkl_dma2d_convert_yuv422()` 的 `yuv_order` 参数选择 `YUYV422_1P` 或
+`UYVY422_1P`；旧接口 `tkl_dma2d_convert()` 保持历史语义，按 UYVY 解释。
+平台通过 `TKL_DMA2D_HAS_CONVERT_YUV422` 声明该能力，转换使用 YCbCr
+（128 为中心）参数。
 
 ## 裁剪与 stride
 
@@ -37,7 +42,8 @@ buffer_addr = frame.pbuf + (axis.y * frame.width + axis.x) * bytes_per_pixel
 
 ## 异步完成
 
-`tkl_dma2d_convert()` 和 `tkl_dma2d_memcpy()` 配置并启动 IPA 后立即返回。
+`tkl_dma2d_convert()`、`tkl_dma2d_convert_yuv422()` 和 `tkl_dma2d_memcpy()`
+配置并启动 IPA 后立即返回。
 `IPA_IRQHandler()` 处理以下事件：
 
 - `IPA_INT_FTF`：正常完成，回调 `TUYA_DMA2D_TRANS_COMPLETE_ISR`
