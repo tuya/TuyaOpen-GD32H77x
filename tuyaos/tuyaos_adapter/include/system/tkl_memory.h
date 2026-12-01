@@ -128,6 +128,20 @@ void *tkl_system_psram_realloc(void *ptr, size_t size);
  */
 int tkl_system_psram_get_free_heap_size(void);
 
+/**
+ * @brief Copy bytes between SRAM and mapped PSRAM using aligned word access.
+ *
+ * Handles arbitrary byte lengths and offsets, and flushes the OSPI bus after
+ * the transfer. Returns NULL if either address is outside the PSRAM window or
+ * the transfer cannot be completed.
+ */
+void *tkl_system_psram_memcpy(void *dst, const void *src, size_t size);
+
+/**
+ * @brief Fill mapped PSRAM using aligned word access.
+ */
+void *tkl_system_psram_memset(void *dst, int value, size_t size);
+
 #endif
 
 /**

@@ -936,6 +936,16 @@ void tkl_system_psram_free(void *ptr)
     __tkl_psram_unlock();
 }
 
+void *tkl_system_psram_memcpy(void *dst, const void *src, size_t size)
+{
+    return __tkl_psram_memcpy(dst, src, size);
+}
+
+void *tkl_system_psram_memset(void *dst, int value, size_t size)
+{
+    return __tkl_psram_memset(dst, value, size);
+}
+
 static void *__tkl_psram_memcpy(void *dst, const void *src, size_t size)
 {
     if (!s_psram_initialized || !__tkl_psram_lock()) {
