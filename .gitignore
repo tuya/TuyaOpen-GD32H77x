@@ -14,6 +14,13 @@ dist/
 /tests/Testing/
 /tests/cmake_install.cmake
 /tests/tuyaos_adapter/
+/tests/generated*/
+/tests/project/
+/tests/test_*
+!/tests/test_*.c
+!/tests/test_*.h
+!/tests/test_*.py
+!/tests/test_*.sh
 .cache/
 *.log
 .DS_Store
