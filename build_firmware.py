@@ -54,14 +54,6 @@ def main():
         return
 
     data = json.loads((parameters / "build_param.json").read_text())
-    supported_targets = {
-        ("GD32H779V_START", "GD32H779VW"),
-        ("GD32H779I_DESK_BUDDY", "GD32H779IW"),
-        ("GD32H77EI_DESK_BUDDY", "GD32H77EIW"),
-    }
-    if (data["PLATFORM_BOARD"], data["PLATFORM_CHIP"]) not in supported_targets:
-        parser.error("Unsupported GD32H77X board/chip combination: {}/{}".format(
-            data["PLATFORM_BOARD"], data["PLATFORM_CHIP"]))
     root = Path(__file__).resolve().parent
     output = Path(data["BIN_OUTPUT_DIR"])
     project_name = data["CONFIG_PROJECT_NAME"]
