@@ -16,6 +16,15 @@ extern void app_entry(void *argument);
 
 int main(void)
 {
+    /* The boot flow used by packaged images can enter main() without running
+     * the application's SystemInit(), so enable CP10/CP11 here as well.  The
+     * newlib routines referenced by logging contain VFP instructions. */
+#if (__FPU_PRESENT == 1)
+    SCB->CPACR |= (uint32_t)((0x03U << 10U * 2U) | (0x03U << 11U * 2U));
+    __DSB();
+    __ISB();
+#endif
+
     /* Application .text/.rodata execute from ECNVM on GD32H779V_START.
      * ECNVM has a high instruction-fetch latency; without I-Cache, tight
      * software crypto loops in mbedTLS run several times slower. Keep D-Cache
