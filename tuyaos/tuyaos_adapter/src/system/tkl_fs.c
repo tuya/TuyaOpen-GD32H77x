@@ -72,6 +72,7 @@ int32_t tkl_fs_mount(const char *path, FS_DEV_TYPE_T dev_type)
     strcpy(s_mount_path, path);
     fr = f_mount(&s_fatfs, "", 1);
     if (fr != FR_OK) {
+        PR_ERR("f_mount('%s') failed: %d", path, fr);
         s_mounted = false;
         return -1;
     }

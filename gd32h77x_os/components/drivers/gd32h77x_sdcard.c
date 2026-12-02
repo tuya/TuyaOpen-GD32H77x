@@ -206,6 +206,17 @@ static void gpio_config(void)
 #define SD_CLK_DIV_TRANS_SDR104SPEED        ((uint32_t)0x0001)        /* SD clock division in SDR104 high speed transmission phase */
 #define SD_CLK_DIV_TRANS_DDR50SPEED         ((uint32_t)0x0004)        /* SD clock division in DDR50 high speed transmission phase */
 
+#ifndef GD32H77X_SDIO_DEFAULT_CLOCK_DIVIDER
+#define GD32H77X_SDIO_DEFAULT_CLOCK_DIVIDER SD_CLK_DIV_TRANS_DSPEED
+#endif
+
+#if defined(ENABLE_GD32H77X_SDIO_DEFAULT_CLOCK_FALLING) && \
+    (ENABLE_GD32H77X_SDIO_DEFAULT_CLOCK_FALLING == 1)
+#define SD_DEFAULT_CLOCK_EDGE SDIO_SDIOCLKEDGE_FALLING
+#else
+#define SD_DEFAULT_CLOCK_EDGE SDIO_SDIOCLKEDGE_RISING
+#endif
+
 #define SDIO_MASK_INTC_FLAGS                ((uint32_t)0x1FE00FFF)    /* mask flags of SDIO_INTC */
 #define SDIO_MASK_CMD_FLAGS                 ((uint32_t)0x002000C5)    /* mask flags of CMD FLAGS */
 #define SDIO_MASK_DATA_FLAGS                ((uint32_t)0x18000F3A)    /* mask flags of DATA FLAGS */
@@ -584,7 +595,8 @@ sd_error_enum sd_bus_mode_config(uint32_t busmode, uint32_t speed)
         sdio_hardware_clock_enable(SDIO);
     } else if(speed == SD_SPEED_DEFAULT) {
         /* change the clock to default speed , user according to the speed configuration */
-        sdio_clock_config(SDIO, SDIO_SDIOCLKEDGE_RISING, SDIO_CLOCKPWRSAVE_DISABLE, SD_CLK_DIV_TRANS_DSPEED);
+        sdio_clock_config(SDIO, SD_DEFAULT_CLOCK_EDGE, SDIO_CLOCKPWRSAVE_DISABLE,
+                          GD32H77X_SDIO_DEFAULT_CLOCK_DIVIDER);
         sdio_hardware_clock_enable(SDIO);
     }
     return status;

@@ -338,6 +338,15 @@ choice
         bool "SDIO1"
 endchoice
 
+config ENABLE_GD32H77X_SDIO_DEFAULT_CLOCK_FALLING
+    bool "Use the falling SDIO clock edge at default card speed"
+    default n
+
+config GD32H77X_SDIO_DEFAULT_CLOCK_DIVIDER
+    int "SDIO default-speed clock divider"
+    range 1 1023
+    default 8
+
 endmenu
 
 endmenu
