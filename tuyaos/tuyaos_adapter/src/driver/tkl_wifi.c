@@ -33,6 +33,9 @@ extern void at_socket_wifi_join_set(bool active);
 extern void at_socket_dns_cache_flush(void);
 
 #define AT_WIFI_COMMAND_TIMEOUT_MS 30000U
+#define AT_WIFI_NEGOTIATE_TIMEOUT_MS 5000U
+
+static uint32_t wifi_now_ms(void);
 #define AT_WIFI_REPLY_SIZE 2048U
 #define AT_WIFI_DISCONNECT_SETTLE_MS 300U
 
@@ -118,16 +121,26 @@ static bool wifi_field_valid(const uint8_t *value, size_t length, size_t maximum
 static OPERATE_RET wifi_execute(const char *command, char *reply, size_t reply_capacity, size_t *reply_length,
                                 uint32_t timeout_ms)
 {
+    uint32_t start_ms;
+    uint32_t elapsed_ms;
+    uint32_t negotiate_timeout_ms;
+
     if (!command || !reply || reply_capacity < 2U) return OPRT_INVALID_PARM;
-    if (tuya_at_status_to_oprt(at_device_negotiate(AT_WIFI_COMMAND_TIMEOUT_MS)) != OPRT_OK) {
+    start_ms = wifi_now_ms();
+    negotiate_timeout_ms = timeout_ms < AT_WIFI_NEGOTIATE_TIMEOUT_MS ? timeout_ms : AT_WIFI_NEGOTIATE_TIMEOUT_MS;
+    if (tuya_at_status_to_oprt(at_device_negotiate(negotiate_timeout_ms)) != OPRT_OK) {
         return OPRT_COM_ERROR;
+    }
+    elapsed_ms = wifi_now_ms() - start_ms;
+    if (elapsed_ms >= timeout_ms) {
+        return OPRT_TIMEOUT;
     }
     at_request_t request = {.command = command,
                                     .command_length = strlen(command),
                                     .reply = reply,
                                     .reply_capacity = reply_capacity,
                                     .reply_length = reply_length,
-                                    .timeout_ms = timeout_ms};
+                                    .timeout_ms = timeout_ms - elapsed_ms};
     at_result_t result = AT_RESULT_NONE;
     OPERATE_RET status = tuya_at_status_to_oprt(at_device_execute(&request, &result));
     if (status != OPRT_OK) return status;
