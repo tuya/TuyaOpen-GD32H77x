@@ -35,7 +35,10 @@ class TestGd32h77xSwdBackend(unittest.TestCase):
             },
             "addresses": {"flash": "0x08000000"},
         }
-        self.config = {"CONFIG_FLASH_SWD_PACK": "/local/approved.pack"}
+        self.config = {
+            "CONFIG_FLASH_SWD_PACK": "/local/approved.pack",
+            "CONFIG_FLASH_SWD_FREQUENCY_HZ": "1000000",
+        }
         self.calls = []
         self.payload = None
         self.readback_delta = 0
@@ -94,6 +97,7 @@ class TestGd32h77xSwdBackend(unittest.TestCase):
                        "resume_on_disconnect=false"):
             self.assertIn(option, flash)
         self.assertIn("smart_flash=false", flash)
+        self.assertEqual(flash[flash.index("-M") + 1], "attach")
         self.assertIn("--no-reset", flash)
         self.assertIn("--no-config", flash)
         self.assertEqual(len(self.payload), 65536)

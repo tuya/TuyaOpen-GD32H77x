@@ -74,16 +74,18 @@ class MemoryLayoutResolverTests(unittest.TestCase):
             platform_root=PLATFORM, boards_root=ROOT / "boards")
         layout = manifest["layout"]
         self.assertEqual(layout["partitions"]["ecnvm_code"]["logical_base"], 0x08200000)
-        self.assertEqual(layout["partitions"]["ecnvm_code"]["size_bytes"], 0x700000)
+        self.assertEqual(layout["partitions"]["ecnvm_code"]["size_bytes"], 0x380000)
+        self.assertEqual(layout["partitions"]["ecnvm_staging"]["logical_base"], 0x08580000)
+        self.assertEqual(layout["partitions"]["ecnvm_staging"]["size_bytes"], 0x380000)
         self.assertEqual(layout["partitions"]["ecnvm_code"]["role"], "data")
-        self.assertEqual(layout["partitions"]["kv"]["logical_base"], 0x08900000)
-        self.assertEqual(layout["partitions"]["kv"]["size_bytes"], 0x00080000)
-        self.assertEqual(layout["partitions"]["kv"]["erase_bytes"], 0x1000)
-        self.assertEqual(layout["partitions"]["kv"]["program_bytes"], 8)
-        self.assertEqual(layout["partitions"]["cnvm_reserved"]["logical_base"], 0x08180000)
-        self.assertEqual(layout["partitions"]["cnvm_reserved"]["size_bytes"], 0x00080000)
+        self.assertEqual(layout["partitions"]["tuya"]["logical_base"], 0x08900000)
+        self.assertEqual(layout["partitions"]["tuya"]["size_bytes"], 0x00080000)
+        self.assertEqual(layout["partitions"]["tuya"]["erase_bytes"], 0x1000)
+        self.assertEqual(layout["partitions"]["tuya"]["program_bytes"], 8)
+        self.assertEqual(layout["partitions"]["cnvm_reserved"]["logical_base"], 0x081E0000)
+        self.assertEqual(layout["partitions"]["cnvm_reserved"]["size_bytes"], 0x00020000)
         self.assertIn({"name": "ECNVM", "origin": 0x08200000,
-                       "length": 0x700000, "attributes": "rx"}, layout["linker_memory"])
+                       "length": 0x380000, "attributes": "rx"}, layout["linker_memory"])
         ecnvm = next(item for item in layout["devices"] if item["region"] == "ECNVM")
         self.assertEqual(ecnvm["erase_bytes"], 0x1000)
         self.assertEqual(ecnvm["page_bytes"], 0x1000)
@@ -91,7 +93,7 @@ class MemoryLayoutResolverTests(unittest.TestCase):
         self.assertEqual(ecnvm["swd_erase_bytes"], 0x10000)
         self.assertEqual(ecnvm["swd_program_bytes"], 32)
         self.assertEqual(ecnvm["backend_status"], "implemented")
-        self.assertEqual(layout["flash_image"]["end_address"], 0x08090000)
+        self.assertEqual(layout["flash_image"]["end_address"], 0x080E0000)
         inputs = {item["kind"]: item for item in manifest["source"]["sourceInputs"]}
         self.assertEqual(inputs["partitions"]["sourceKind"], "platform_default")
         self.assertEqual(inputs["flash_devices"]["sourceKind"], "platform_default")
@@ -119,16 +121,16 @@ class MemoryLayoutResolverTests(unittest.TestCase):
         source = (PLATFORM / "gd32h77x_os/chips/GD32H779VW/partitions.csv").read_text()
         cases = (
             (_replace_partition_row(
-                source, "ecnvm_code",
-                "ecnvm_code,internal_ecnvm,0K,7164K,0x08200000"),
-             "ecnvm_code must end immediately before the kv partition"),
+                source, "ecnvm_staging",
+                "ecnvm_staging,internal_ecnvm,3584K,3580K,0x08580000"),
+             "ecnvm_code/staging must end immediately before the kv partition"),
             (_replace_partition_row(
                 source, "ecnvm_code",
                 "ecnvm_code,internal_ecnvm,0K,7424K,0x08200000"),
              "overlap in logical address space"),
             (_replace_partition_row(
-                source, "kv",
-                "kv,internal_ecnvm,7168K,256K,0x08900000"),
+                source, "tuya",
+                "tuya,internal_ecnvm,7168K,256K,0x08900000"),
              "outside kv partition"),
             (_replace_partition_row(
                 source, "tuya_uf",
@@ -175,13 +177,37 @@ class MemoryLayoutResolverTests(unittest.TestCase):
                 self.assertEqual(manifest["layout"]["target_chip"], chip)
                 devices = {item["id"]: item for item in manifest["layout"]["devices"]}
                 self.assertEqual(devices["internal_flash"]["capacity_bytes"], facts[0])
+                parts = manifest["layout"]["partitions"]
+                self.assertEqual(len(manifest["layout"]["tuya_subareas"]), 6)
+                self.assertEqual(manifest["layout"]["ota_policy"]["kv"], "tuya")
+                self.assertEqual(parts["primary"]["size_bytes"], parts["staging"]["size_bytes"])
+                self.assertEqual(parts["scratch"]["size_bytes"], 64 * 1024)
+                self.assertEqual(parts["metadata"]["size_bytes"], 128 * 1024)
                 if facts[3]:
                     self.assertEqual(devices["internal_ecnvm"]["capacity_bytes"], facts[3])
                     self.assertEqual(
                         devices["internal_ecnvm"]["vendor_algorithm"], facts[4])
+                    code_size = (3584 if facts[3] == 0x780000 else 1536) * 1024
+                    self.assertEqual(parts["ecnvm_code"]["size_bytes"], code_size)
+                    self.assertEqual(parts["ecnvm_staging"]["size_bytes"], code_size)
+                    self.assertEqual(parts["ecnvm_staging"]["logical_base"],
+                                     parts["ecnvm_code"]["logical_base"] + code_size)
+                    self.assertEqual(parts["tuya"]["size_bytes"], 512 * 1024)
+                    self.assertEqual(manifest["layout"]["ota_policy"]["status"],
+                                     "implemented")
                 else:
                     self.assertNotIn("internal_ecnvm", devices)
-                self.assertEqual(manifest["layout"]["ota_policy"]["status"], "planned_not_implemented")
+                    self.assertNotIn("ecnvm_code", parts)
+                    self.assertNotIn("ecnvm_staging", parts)
+                    self.assertEqual(parts["tuya"]["size_bytes"], 384 * 1024)
+                    self.assertEqual(parts["primary"]["size_bytes"], 512 * 1024)
+                    self.assertEqual(parts["staging"]["size_bytes"], 512 * 1024)
+                    subareas = manifest["layout"]["tuya_subareas"]
+                    self.assertEqual(len(subareas), 6)
+                    self.assertTrue(all(item["size_bytes"] == 64 * 1024
+                                        for item in subareas))
+                    self.assertEqual(manifest["layout"]["ota_policy"]["status"],
+                                     "planned_not_implemented")
                 internal_size = sum(
                     item["size_bytes"] for item in manifest["layout"]["partitions"].values()
                     if item["segments"] and all(segment["device"] == "internal_flash"
@@ -202,24 +228,44 @@ class MemoryLayoutResolverTests(unittest.TestCase):
             manifest = _resolve(Path(temp))
         self.assertEqual(manifest["source"]["sourceKind"], "platform_default")
         parts = manifest["layout"]["partitions"]
-        self.assertEqual(sum(item["size_bytes"] for item in parts.values()), 2 * 1024 * 1024)
+        internal_size = sum(
+            item["size_bytes"] for item in parts.values()
+            if item["segments"] and all(segment["device"] == "internal_flash"
+                                        for segment in item["segments"]))
+        self.assertEqual(internal_size, 2 * 1024 * 1024)
+        self.assertEqual(parts["boot"]["size_bytes"], 64 * 1024)
         self.assertEqual(parts["primary"]["size_bytes"], 832 * 1024)
         self.assertEqual(parts["staging"]["size_bytes"], 832 * 1024)
+        self.assertEqual(parts["scratch"]["size_bytes"], 64 * 1024)
+        self.assertEqual(parts["metadata"]["size_bytes"], 128 * 1024)
+        self.assertEqual(parts["cnvm_reserved"]["size_bytes"], 128 * 1024)
+        self.assertEqual(parts["ecnvm_code"]["size_bytes"], 3584 * 1024)
+        self.assertEqual(parts["ecnvm_staging"]["size_bytes"], 3584 * 1024)
+        self.assertEqual(parts["ecnvm_staging"]["logical_base"], 0x08580000)
+        self.assertEqual(parts["tuya"]["size_bytes"], 512 * 1024)
+        self.assertEqual(manifest["layout"]["ota_policy"]["status"], "implemented")
         self.assertEqual(manifest["layout"]["flash_image"]["capacity_bytes"], 896 * 1024)
         self.assertEqual(len(manifest["source"]["sourceInputs"]), 2)
         devices = {item["id"]: item for item in manifest["layout"]["devices"]}
         self.assertEqual(devices["internal_flash"]["vendor_algorithm"],
                          "GD32H77x_78x_CNVM_2M.FLM")
 
-    def test_h77e_uses_direct_vector_boot_at_cnvm_base(self):
+    def test_h77e_desk_buddy_uses_pingpong_application_vectors(self):
         manifest = resolver.resolve_build_layout(
             _params(ROOT, "GD32H77EIW", "GD32H77EI_DESK_BUDDY"),
             platform_root=PLATFORM, boards_root=ROOT / "boards")
         layout = manifest["layout"]
         self.assertEqual(layout["partitions"]["boot"]["logical_base"], 0x08000000)
         self.assertEqual(layout["partitions"]["primary"]["logical_base"], 0x08010000)
-        self.assertEqual(layout["flash_image"]["vector_partition"], "boot")
+        self.assertEqual(layout["flash_image"]["vector_partition"], "primary")
         self.assertEqual(layout["flash_image"]["start_address"], 0x08000000)
+        self.assertEqual(layout["partitions"]["ecnvm_staging"]["size_bytes"],
+                         0x380000)
+        inputs = {item["kind"]: item for item in manifest["source"]["sourceInputs"]}
+        self.assertEqual(inputs["partitions"]["sourceKind"], "platform_default")
+        self.assertEqual(
+            inputs["partitions"]["sourcePath"],
+            "platform/GD32H77X/gd32h77x_os/chips/GD32H77EIW/partitions.csv")
 
     def test_h779_keeps_legacy_application_vectors_in_primary(self):
         manifest = resolver.resolve_build_layout(

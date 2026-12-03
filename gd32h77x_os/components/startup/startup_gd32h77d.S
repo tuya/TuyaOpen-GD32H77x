@@ -46,4 +46,8 @@ Reset_Handler:
 
 .section .boot_table,"a",%progbits
 .word _sp
+#ifdef GD32H77X_UPGRADE_ENABLED
+.word gd32h77x_upgrade_boot_entry
+#else
 .word Reset_Handler
+#endif

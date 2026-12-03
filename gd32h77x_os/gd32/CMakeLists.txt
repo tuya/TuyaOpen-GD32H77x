@@ -18,6 +18,7 @@ add_library(gd32h77x_gd32_sdk STATIC
     GD32H77x_78x_standard_peripheral/Source/gd32h77x_78x_dma.c
     GD32H77x_78x_standard_peripheral/Source/gd32h77x_78x_ospi.c
     GD32H77x_78x_standard_peripheral/Source/gd32h77x_78x_ospim.c
+    GD32H77x_78x_standard_peripheral/Source/gd32h77x_78x_nvmc.c
 )
 target_include_directories(gd32h77x_gd32_sdk PUBLIC
     ${CMAKE_CURRENT_LIST_DIR}/include

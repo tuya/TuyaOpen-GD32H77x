@@ -470,12 +470,12 @@ OPERATE_RET tkl_flash_get_one_type_info(TUYA_FLASH_TYPE_E type, TUYA_FLASH_BASE_
     case TUYA_FLASH_TYPE_OTA:
         start = GD32H77X_STAGING_BASE;
         size = GD32H77X_STAGING_SIZE;
-        block_size = UINT32_C(0x00001000);
+        block_size = UINT32_C(0x00010000);
         break;
     case TUYA_FLASH_TYPE_INFO:
         start = GD32H77X_METADATA_BASE;
         size = GD32H77X_METADATA_SIZE;
-        block_size = UINT32_C(0x00001000);
+        block_size = UINT32_C(0x00010000);
         break;
     default:
         return OPRT_NOT_SUPPORTED;

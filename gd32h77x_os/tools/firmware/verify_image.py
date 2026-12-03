@@ -45,20 +45,35 @@ def _cpu_partition_base(resolved, name):
 
 
 def verify(elf_path, bin_path, resolved_layout_path, bin_name=None, elf_name=None,
-           ecnvm_bin_path=None, ecnvm_enabled=False):
+           ecnvm_bin_path=None, ecnvm_enabled=False, slot="a"):
+    slot = slot.lower()
+    if slot not in ("a", "b"):
+        raise ValueError("slot must be a or b")
     resolved = json.loads(Path(resolved_layout_path).read_text())
-    primary_partition = _partition(resolved, "primary")
+    cnvm_partition_name = "primary" if slot == "a" else "staging"
+    ecnvm_partition_name = "ecnvm_code" if slot == "a" else "ecnvm_staging"
+    primary_partition = _partition(resolved, cnvm_partition_name)
     tuya_partition_id = resolved["layout"]["ota_policy"]["kv"]
     tuya_partition = _partition(resolved, tuya_partition_id)
     boot_base = _cpu_partition_base(resolved, "boot")
-    primary_base = _cpu_partition_base(resolved, "primary")
+    primary_base = _cpu_partition_base(resolved, cnvm_partition_name)
     app_limit = primary_base + _number(primary_partition["size_bytes"])
+    try:
+        ecnvm_partition = _partition(resolved, ecnvm_partition_name)
+    except ValueError:
+        ecnvm_partition = None
     ecnvm_regions = [item for item in resolved["layout"].get("linker_memory", [])
                      if item.get("name") == "ECNVM"]
     if len(ecnvm_regions) > 1:
         raise ValueError("Resolved layout has multiple ECNVM regions")
-    ecnvm_base = _number(ecnvm_regions[0]["origin"]) if ecnvm_regions else 0
-    ecnvm_limit = ecnvm_base + _number(ecnvm_regions[0]["length"]) if ecnvm_regions else 0
+    if slot == "a":
+        ecnvm_base = _number(ecnvm_regions[0]["origin"]) if ecnvm_regions else 0
+        ecnvm_limit = ecnvm_base + _number(ecnvm_regions[0]["length"]) if ecnvm_regions else 0
+    elif ecnvm_partition is not None:
+        ecnvm_base = _cpu_partition_base(resolved, ecnvm_partition_name)
+        ecnvm_limit = ecnvm_base + _number(ecnvm_partition["size_bytes"])
+    else:
+        raise ValueError("slot B requires an ecnvm_staging partition")
     ecnvm_binary = Path(ecnvm_bin_path).read_bytes() if ecnvm_bin_path else None
     tuya_base = _number(tuya_partition["logical_base"])
     devices = {device["id"]: device for device in resolved.get("layout", {}).get("devices", [])}
@@ -68,22 +83,31 @@ def verify(elf_path, bin_path, resolved_layout_path, bin_name=None, elf_name=Non
         kv_device = devices.get(kv_segments[0].get("device"))
         kv_on_ecnvm = bool(kv_device and kv_device.get("region") == "ECNVM")
     if ecnvm_regions:
-        ecnvm_code = _partition(resolved, "ecnvm_code")
-        ecnvm_code_end = (_number(ecnvm_code["logical_base"]) +
-                          _number(ecnvm_code["size_bytes"]))
-        if (ecnvm_base != _number(ecnvm_code["logical_base"]) or
-                ecnvm_limit != ecnvm_code_end):
-            raise ValueError("ECNVM linker region differs from the ecnvm_code partition")
+        if slot == "a":
+            ecnvm_code = _partition(resolved, "ecnvm_code")
+            ecnvm_code_end = (_number(ecnvm_code["logical_base"]) +
+                              _number(ecnvm_code["size_bytes"]))
+            if (ecnvm_base != _number(ecnvm_code["logical_base"]) or
+                    ecnvm_limit != ecnvm_code_end):
+                raise ValueError("ECNVM linker region differs from the ecnvm_code partition")
         if ecnvm_binary is not None and len(ecnvm_binary) > ecnvm_limit - ecnvm_base:
             raise ValueError("ECNVM BIN extends beyond the ecnvm_code partition")
-        if kv_on_ecnvm and (ecnvm_limit != tuya_base or
+        last_ecnvm_partition = _partition(resolved, "ecnvm_code")
+        if "ecnvm_staging" in resolved["layout"].get("partitions", {}):
+            last_ecnvm_partition = _partition(resolved, "ecnvm_staging")
+        last_ecnvm_end = (_number(last_ecnvm_partition["logical_base"]) +
+                          _number(last_ecnvm_partition["size_bytes"]))
+        if kv_on_ecnvm and (last_ecnvm_end != tuya_base or
                             _number(tuya_partition["logical_base"]) +
                             _number(tuya_partition["size_bytes"]) !=
                             _number(kv_device["cpu_base"]) + _number(kv_device["capacity_bytes"])):
-            raise ValueError("ECNVM code must end at the KV partition and KV must end at ECNVM")
+            raise ValueError("ECNVM slots must end at the KV partition and KV must end at ECNVM")
     flash_image = resolved.get("layout", {}).get("flash_image", {})
-    vector_partition = flash_image.get("vector_partition", "primary")
-    if vector_partition not in ("boot", "primary"):
+    if slot == "a":
+        vector_partition = flash_image.get("vector_partition", "primary")
+    else:
+        vector_partition = "staging"
+    if vector_partition not in ("boot", "primary", "staging"):
         raise ValueError("Resolved flash image has an invalid vector partition")
     vector_base = _cpu_partition_base(resolved, vector_partition)
     ram_regions = [entry for entry in resolved.get("layout", {}).get("linker_memory", [])
@@ -92,7 +116,7 @@ def verify(elf_path, bin_path, resolved_layout_path, bin_name=None, elf_name=Non
         raise ValueError("Resolved layout must define exactly one AXISRAM linker region")
     ram_base = _number(ram_regions[0]["origin"])
     ram_limit = ram_base + _number(ram_regions[0]["length"])
-    if (_number(flash_image.get("start_address", -1)) != boot_base
+    if slot == "a" and (_number(flash_image.get("start_address", -1)) != boot_base
             or _number(flash_image.get("end_address", -1)) != app_limit):
         raise ValueError("Resolved full-image window differs from the mapped boot/primary regions")
     if boot_base > vector_base or app_limit <= vector_base:
@@ -211,19 +235,23 @@ def verify(elf_path, bin_path, resolved_layout_path, bin_name=None, elf_name=Non
         raise ValueError("ECNVM BIN was supplied but ELF has no ECNVM load sections")
     if bool(ecnvm_enabled) != bool(ecnvm_ranges):
         raise ValueError("ECNVM verification mode does not match ELF ECNVM sections")
-    if vector_partition == "primary" and binary[:8] != elf[boot[4]:boot[4] + 8]:
+    if vector_partition in ("primary", "staging") and binary[:8] != elf[boot[4]:boot[4] + 8]:
         raise ValueError("BIN boot table differs from ELF")
     vector_data = binary[vector_base - boot_base:vector_base - boot_base + vectors[5]]
     if vector_data != elf[vectors[4]:vectors[4] + vectors[5]]:
         raise ValueError("BIN vectors differ from ELF")
-    stack, reset = struct.unpack_from("<II", binary)
+    if vector_partition == "boot":
+        stack, reset = struct.unpack_from("<II", binary)
+    else:
+        stack, reset = struct.unpack_from("<II", binary, vector_base - boot_base)
     if stack != ram_limit or stack != symbols["_sp"] or stack % 8:
         raise ValueError("Invalid initial stack pointer")
     if reset != entry or reset != symbols["Reset_Handler"] or not reset & 1:
         raise ValueError("Invalid Thumb reset entry")
-    if binary[:8] != vector_data[:8]:
+    if vector_partition == "boot" and binary[:8] != vector_data[:8]:
         raise ValueError("Boot and vector entries disagree")
-    if any(byte != 0xFF for byte in binary[8:vector_base - boot_base]):
+    if vector_partition == "boot" and any(
+            byte != 0xFF for byte in binary[8:vector_base - boot_base]):
         raise ValueError("Boot sector gap must be erased bytes")
     for index, name in ((11, "SVC_Handler"), (14, "PendSV_Handler"), (15, "SysTick_Handler")):
         handler = struct.unpack_from("<I", vector_data, index * 4)[0]
@@ -248,7 +276,7 @@ def verify(elf_path, bin_path, resolved_layout_path, bin_name=None, elf_name=Non
     elf_sha = hashlib.sha256(elf).hexdigest()
     bin_sha = hashlib.sha256(binary).hexdigest()
     allowwrite = []
-    for partition_name in ("boot", "primary"):
+    for partition_name in ("boot", cnvm_partition_name):
         item = _partition(resolved, partition_name)
         for segment in item["segments"]:
             logical_base = _number(item["logical_base"]) + _segment_number(segment, "logical_offset")
@@ -298,11 +326,12 @@ def main():
     parser.add_argument("--elf-name")
     parser.add_argument("--ecnvm-bin", type=Path)
     parser.add_argument("--ecnvm-enabled", action="store_true")
+    parser.add_argument("--slot", choices=("a", "b"), default="a")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     try:
         result = verify(args.elf, args.binary, args.resolved_layout, args.bin_name, args.elf_name,
-                        args.ecnvm_bin, args.ecnvm_enabled)
+                        args.ecnvm_bin, args.ecnvm_enabled, args.slot)
     except (ValueError, KeyError, IndexError, struct.error) as error:
         parser.error(str(error))
     report = json.dumps(result, indent=2) + "\n"

@@ -284,7 +284,8 @@ def _load_csv_layout(partition_path: Path, device_path: Path, *, expected: dict,
     layout_id = "gd32h77x_{}_{}".format(source_kind, expected["target_chip"].lower())
     role_names = {part["role"]: name for name, part in partition_defs.items()}
     ota_policy = {
-        "status": "planned_not_implemented",
+        "status": ("implemented" if "ecnvm_staging" in partition_defs
+                   else "planned_not_implemented"),
         "primary": "primary",
         "staging": "staging",
         "metadata": "metadata",
@@ -713,6 +714,7 @@ def _normalize_layout(layout: dict, geometries: dict, expected: dict) -> dict:
                 raise LayoutError("tuya subareas {} and {} overlap".format(left[2], right[2]))
         normalized_subareas.sort(key=lambda item: item["relative_offset_bytes"])
     generated_macros = {
+        "GD32H77X_LAYOUT_ID",
         "GD32H77X_LAYOUT_DEVICE_COUNT",
         "GD32H77X_LAYOUT_PARTITION_COUNT",
         "GD32H77X_LAYOUT_SEGMENT_COUNT",
@@ -875,16 +877,26 @@ def _normalize_layout(layout: dict, geometries: dict, expected: dict) -> dict:
         if kv_partition["logical_base"] + kv_partition["size_bytes"] != kv_device_end:
             raise LayoutError("tuya kv parent must end at its mapped device boundary")
     if "ecnvm_code" in partition_map and normalized_subareas:
-        ecnvm_partition = partition_map["ecnvm_code"]
         kv_partition = role_map["kv"]
-        ecnvm_segment = ecnvm_partition["segments"][0]
         kv_segment = kv_partition["segments"][0]
-        if (ecnvm_segment["device"] == kv_segment["device"] and
-                (ecnvm_partition["logical_base"] + ecnvm_partition["size_bytes"] !=
-                 kv_partition["logical_base"] or
-                 ecnvm_segment["device_offset_bytes"] + ecnvm_partition["size_bytes"] !=
-                 kv_segment["device_offset_bytes"])):
-            raise LayoutError("ecnvm_code must end immediately before the kv partition")
+        code_partition = partition_map["ecnvm_code"]
+        code_segment = code_partition["segments"][0]
+        if code_segment["device"] == kv_segment["device"]:
+            end_logical = code_partition["logical_base"] + code_partition["size_bytes"]
+            end_device = code_segment["device_offset_bytes"] + code_partition["size_bytes"]
+            staging = partition_map.get("ecnvm_staging")
+            if staging is not None:
+                staging_segment = staging["segments"][0]
+                if (staging_segment["device"] != kv_segment["device"] or
+                        staging["logical_base"] != end_logical or
+                        staging_segment["device_offset_bytes"] != end_device):
+                    raise LayoutError("ecnvm_staging must immediately follow ecnvm_code")
+                end_logical = staging["logical_base"] + staging["size_bytes"]
+                end_device = (staging_segment["device_offset_bytes"] +
+                              staging["size_bytes"])
+            if (end_logical != kv_partition["logical_base"] or
+                    end_device != kv_segment["device_offset_bytes"]):
+                raise LayoutError("ecnvm_code/staging must end immediately before the kv partition")
     if memory_map["BOOT"]["attributes"] != "rx" or memory_map["CNVM"]["attributes"] != "rx":
         raise LayoutError("BOOT and CNVM linker regions must use attributes rx")
     if "ECNVM" in memory_map:
@@ -895,8 +907,11 @@ def _normalize_layout(layout: dict, geometries: dict, expected: dict) -> dict:
             raise LayoutError("ECNVM linker region must map the declared ecnvm_code partition")
 
     ota_policy = layout.get("ota_policy")
-    if not isinstance(ota_policy, dict) or ota_policy.get("status") != "planned_not_implemented":
-        raise LayoutError("ota_policy must explicitly state planned_not_implemented")
+    if (not isinstance(ota_policy, dict) or
+            ota_policy.get("status") not in ("planned_not_implemented", "implemented")):
+        raise LayoutError("ota_policy must state planned_not_implemented or implemented")
+    if ota_policy.get("status") == "implemented" and "ecnvm_staging" not in partition_map:
+        raise LayoutError("implemented OTA policy requires an ecnvm_staging partition")
     _reject_unknown(ota_policy, _OTA_FIELDS, "ota_policy")
     for field in ("install_strategy", "rollback"):
         _required_string(ota_policy, field, "ota_policy")
@@ -939,8 +954,9 @@ def _normalize_layout(layout: dict, geometries: dict, expected: dict) -> dict:
     partitions.sort(key=lambda item: (item["logical_base"], item["id"]))
     flash_start = flash_device["cpu_base"] + boot_seg["device_offset_bytes"]
     flash_end = flash_device["cpu_base"] + primary_seg["device_offset_bytes"] + primary["size_bytes"]
-    vector_partition = ("boot" if expected["target_chip"].startswith("GD32H77E")
-                        else "primary")
+    vector_partition = (
+        "boot" if expected["target_chip"].startswith("GD32H77E") and
+        "ecnvm_staging" not in partition_defs else "primary")
     return {
         "schema_version": 1,
         "layout_id": layout_id,
@@ -1066,9 +1082,28 @@ def _u32(value: Optional[int]) -> str:
     return "0U" if value is None else "UINT32_C(0x{:08X})".format(value)
 
 
-def _generate_linker(layout: dict) -> str:
+def _generate_linker(layout: dict, slot: str = "a") -> str:
+    regions = layout["linker_memory"]
+    if slot == "b":
+        partitions = layout["partitions"]
+        replacements = {}
+        if "staging" in partitions:
+            replacements["CNVM"] = partitions["staging"]
+        if "ecnvm_staging" in partitions:
+            replacements["ECNVM"] = partitions["ecnvm_staging"]
+        regions = []
+        for region in layout["linker_memory"]:
+            replacement = replacements.get(region["name"])
+            if replacement is None:
+                regions.append(region)
+                continue
+            regions.append({
+                **region,
+                "origin": replacement["logical_base"],
+                "length": replacement["size_bytes"],
+            })
     lines = ["MEMORY", "{"]
-    for region in layout["linker_memory"]:
+    for region in regions:
         lines.append("    {} ({}) : ORIGIN = 0x{:08X}, LENGTH = 0x{:08X}".format(
             region["name"], region["attributes"], region["origin"], region["length"]))
     lines.extend(["}", ""])
@@ -1088,6 +1123,7 @@ def _generate_header(layout: dict) -> str:
         "",
         "#include <stdint.h>",
         "",
+        "#define GD32H77X_LAYOUT_ID {}".format(_c_string(layout["layout_id"])),
         "#define GD32H77X_LAYOUT_DEVICE_COUNT {}U".format(len(devices)),
         "#define GD32H77X_LAYOUT_PARTITION_COUNT {}U".format(len(partitions)),
         "#define GD32H77X_LAYOUT_SEGMENT_COUNT {}U".format(len(all_segments)),
@@ -1265,6 +1301,8 @@ def write_outputs(manifest: dict, out_dir: Path) -> None:
     manifest_content = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     _write_if_changed(out_dir / "resolved_layout.json", manifest_content)
     _write_if_changed(out_dir / "gd32h77x_memory.ldinc", _generate_linker(layout).encode("utf-8"))
+    _write_if_changed(out_dir / "gd32h77x_memory_slot_b.ldinc",
+                      _generate_linker(layout, "b").encode("utf-8"))
     _write_if_changed(out_dir / "include" / "gd32h77x_memory_layout.h", _generate_header(layout).encode("utf-8"))
     _write_if_changed(out_dir / "gd32h77x_memory_layout.c", _generate_table(layout).encode("utf-8"))
 

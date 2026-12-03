@@ -5,6 +5,7 @@ list(APPEND PLATFORM_PUBINC
     "${PLATFORM_PATH}/gd32h77x_os/components/console"
     "${PLATFORM_PATH}/gd32h77x_os/components/drivers"
     "${PLATFORM_PATH}/gd32h77x_os/components/at"
+    "${PLATFORM_PATH}/gd32h77x_os/components/upgrade/include"
     "${PLATFORM_PATH}/gd32h77x_os/gd32/include"
     "${PLATFORM_PATH}/tuyaos/tuyaos_adapter/include/flash"
     "${PLATFORM_PATH}/tuyaos/tuyaos_adapter/include/init/include"

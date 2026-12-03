@@ -1,5 +1,5 @@
 /* Device regions come from the selected resolved flash layout. */
-INCLUDE gd32h77x_memory.ldinc
+INCLUDE @GD32H77X_LINKER_MEMORY_INCLUDE@
 
 /* The resolved flash layout currently describes boot/flash/AXISRAM only.
  * DTCM is a fixed Cortex-M7 core region on GD32H77x. */
@@ -17,6 +17,10 @@ __vector_base = @GD32H77X_LINKER_VECTOR_BASE@;
 SECTIONS
 {
     @GD32H77X_LINKER_BOOT_TABLE@
+    .bootloader : {
+        KEEP(*(.bootloader.text))
+        KEEP(*(.bootloader.rodata))
+    } > BOOT
     .vectors : {
         KEEP(*(.vectors))
         __Vectors_End = .;

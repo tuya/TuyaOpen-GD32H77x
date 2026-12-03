@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
 project(gd32h77x_firmware LANGUAGES C CXX ASM)
 
+set(GD32H77X_OTA_LINK_SLOT "A" CACHE STRING "GD32H77X OTA link slot")
+set_property(CACHE GD32H77X_OTA_LINK_SLOT PROPERTY STRINGS A B)
+string(TOUPPER "${GD32H77X_OTA_LINK_SLOT}" GD32H77X_OTA_LINK_SLOT)
+if(NOT GD32H77X_OTA_LINK_SLOT MATCHES "^[AB]$")
+    message(FATAL_ERROR "GD32H77X_OTA_LINK_SLOT must be A or B")
+endif()
+
 include("${BUILD_PARAM_PATH}/build_param.cmake")
 if(NOT DEFINED GD32H77X_PROJECT_CONTEXT OR NOT EXISTS "${GD32H77X_PROJECT_CONTEXT}")
     message(FATAL_ERROR "Missing GD32H77X project context: ${GD32H77X_PROJECT_CONTEXT}")
@@ -123,7 +130,13 @@ execute_process(
 if(NOT GD32H77X_LAYOUT_RESULT EQUAL 0)
     message(FATAL_ERROR "GD32H77X flash layout resolution failed:\n${GD32H77X_LAYOUT_OUTPUT}${GD32H77X_LAYOUT_ERROR}")
 endif()
-set(GD32H77X_MEMORY_INCLUDE "${GD32H77X_GENERATED_DIR}/gd32h77x_memory.ldinc")
+if(GD32H77X_OTA_LINK_SLOT STREQUAL "B")
+    set(GD32H77X_MEMORY_INCLUDE "${GD32H77X_GENERATED_DIR}/gd32h77x_memory_slot_b.ldinc")
+    set(GD32H77X_LINKER_MEMORY_INCLUDE "gd32h77x_memory_slot_b.ldinc")
+else()
+    set(GD32H77X_MEMORY_INCLUDE "${GD32H77X_GENERATED_DIR}/gd32h77x_memory.ldinc")
+    set(GD32H77X_LINKER_MEMORY_INCLUDE "gd32h77x_memory.ldinc")
+endif()
 set(GD32H77X_LAYOUT_HEADER "${GD32H77X_GENERATED_DIR}/include/gd32h77x_memory_layout.h")
 set(GD32H77X_LAYOUT_SOURCE "${GD32H77X_GENERATED_DIR}/gd32h77x_memory_layout.c")
 set(GD32H77X_RESOLVED_LAYOUT "${GD32H77X_GENERATED_DIR}/resolved_layout.json")
@@ -141,6 +154,20 @@ elseif(GD32H77X_ECNVM_LAYOUT_TYPE STREQUAL "OBJECT")
 else()
     message(FATAL_ERROR "resolved layout ecnvm_code entry is not an object")
 endif()
+string(JSON GD32H77X_ECNVM_STAGING_LAYOUT_TYPE
+    ERROR_VARIABLE GD32H77X_ECNVM_STAGING_LAYOUT_ERROR
+    TYPE "${GD32H77X_RESOLVED_LAYOUT_JSON}" layout partitions ecnvm_staging)
+if(GD32H77X_ECNVM_STAGING_LAYOUT_ERROR)
+    set(GD32H77X_UPGRADE_ENABLED FALSE)
+elseif(GD32H77X_ECNVM_STAGING_LAYOUT_TYPE STREQUAL "OBJECT")
+    set(GD32H77X_UPGRADE_ENABLED TRUE)
+else()
+    message(FATAL_ERROR "resolved layout ecnvm_staging entry is not an object")
+endif()
+if(GD32H77X_UPGRADE_ENABLED)
+    add_compile_definitions(GD32H77X_UPGRADE_ENABLED=1)
+endif()
+
 if(GD32H77X_ECNVM_LAYOUT_ENABLED)
     # Move the application instruction stream and read-only data into
     # executable ECNVM. The vector location is selected separately below.
@@ -153,7 +180,7 @@ endif()
 # GD32H77E boots directly from a full vector table at 0x08000000. H779 keeps
 # the legacy 8-byte boot table at 0x08000000 and its application vectors at
 # 0x08010000.
-if(PLATFORM_CHIP MATCHES "^GD32H77E")
+if(PLATFORM_CHIP MATCHES "^GD32H77E" AND NOT GD32H77X_UPGRADE_ENABLED)
     set(GD32H77X_LINKER_VECTOR_BASE "ORIGIN(BOOT)")
     set(GD32H77X_LINKER_BOOT_TABLE "/DISCARD/ : { *(.boot_table) }")
     set(GD32H77X_LINKER_VECTOR_OUTPUT "> BOOT")
@@ -176,9 +203,12 @@ endif()
 if(EXISTS "${GD32H77X_BOARD_DEVICES}")
     list(APPEND GD32H77X_LAYOUT_DEPENDENCIES "${GD32H77X_BOARD_DEVICES}")
 endif()
+set(GD32H77X_MEMORY_INCLUDE_A "${GD32H77X_GENERATED_DIR}/gd32h77x_memory.ldinc")
+set(GD32H77X_MEMORY_INCLUDE_B "${GD32H77X_GENERATED_DIR}/gd32h77x_memory_slot_b.ldinc")
 add_custom_command(
-    OUTPUT "${GD32H77X_MEMORY_INCLUDE}" "${GD32H77X_LAYOUT_HEADER}"
-           "${GD32H77X_LAYOUT_SOURCE}" "${GD32H77X_RESOLVED_LAYOUT}"
+    OUTPUT "${GD32H77X_MEMORY_INCLUDE_A}" "${GD32H77X_MEMORY_INCLUDE_B}"
+           "${GD32H77X_LAYOUT_HEADER}" "${GD32H77X_LAYOUT_SOURCE}"
+           "${GD32H77X_RESOLVED_LAYOUT}"
     COMMAND "${GD32H77X_PYTHON}" "${GD32H77X_LAYOUT_RESOLVER}"
             --build-params "${BUILD_PARAM_PATH}" --out-dir "${GD32H77X_GENERATED_DIR}"
     DEPENDS ${GD32H77X_LAYOUT_DEPENDENCIES}
@@ -234,6 +264,11 @@ target_include_directories(firmware PRIVATE
 if(GD32H77X_PROJECT_INCLUDE_DIRS)
     target_include_directories(firmware PRIVATE ${GD32H77X_PROJECT_INCLUDE_DIRS})
 endif()
+if(GD32H77X_OTA_LINK_SLOT STREQUAL "B")
+    target_compile_definitions(firmware PRIVATE GD32H77X_OTA_LINK_SLOT_ID=1)
+else()
+    target_compile_definitions(firmware PRIVATE GD32H77X_OTA_LINK_SLOT_ID=0)
+endif()
 if(GD32H77X_PROJECT_COMPILE_DEFINITIONS)
     target_compile_definitions(firmware PRIVATE ${GD32H77X_PROJECT_COMPILE_DEFINITIONS})
 endif()
@@ -246,6 +281,7 @@ target_link_libraries(firmware PRIVATE
     gd32h77x_console
     gd32h77x_drivers
     gd32h77x_at
+    gd32h77x_upgrade
     ${GD32H77X_PROJECT_LIBRARIES}
     m c gcc
     -Wl,--end-group)
@@ -257,7 +293,8 @@ endforeach()
 set_target_properties(firmware PROPERTIES SUFFIX .elf LINK_DEPENDS
     "${LINKER};${LINKER_TEMPLATE};${GD32H77X_MEMORY_INCLUDE};${GD32H77X_LAYOUT_HEADER};${GD32H77X_LAYOUT_SOURCE};${GD32H77X_RESOLVED_LAYOUT};${GD32H77X_CONFIG_HEADER}")
 add_custom_target(gd32h77x_layout DEPENDS
-    "${GD32H77X_MEMORY_INCLUDE}" "${GD32H77X_LAYOUT_HEADER}" "${GD32H77X_LAYOUT_SOURCE}" "${GD32H77X_RESOLVED_LAYOUT}")
+    "${GD32H77X_MEMORY_INCLUDE_A}" "${GD32H77X_MEMORY_INCLUDE_B}"
+    "${GD32H77X_LAYOUT_HEADER}" "${GD32H77X_LAYOUT_SOURCE}" "${GD32H77X_RESOLVED_LAYOUT}")
 add_dependencies(firmware gd32h77x_layout)
 if(GD32H77X_ECNVM_LAYOUT_ENABLED)
     add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ecnvm_code.bin"

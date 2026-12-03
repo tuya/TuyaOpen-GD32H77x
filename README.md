@@ -9,7 +9,7 @@ VW553 时直接使用 [START 配套 VW553 固件](../../boards/GD32H77X/GD32H779
 
 ## 当前状态
 
-截至 2026 年 11 月 6 日，当前实现覆盖主仓构建集成、原厂启动与驱动依赖、FreeRTOS、日志、TKL 线程/内存/互斥锁/信号量/队列/时间、生成布局表驱动的 Flash 地址路由、硬件熵采集 helper、UART AT 接收解析器和独立事务状态机。布局 manifest 绑定 board/chip、布局摘要、ELF/BIN 名称和 digest；构建会把 ELF、CNVM 内部镜像、报告、ECNVM 及显式外部 payload 打进自包含 QIO 交付固件，flash bridge 烧录前重新解析当前布局并复核镜像。CNVM 有受限 DFU/SWD/UART ROM ISP 写入路径，DFU 与 SWD 均已支持 CNVM+ECNVM 双区域写入；GinoPi 外部 NOR 有基于 SRAM loader 的 SWD 写入路径。2026 年 10 月 20 日已在 GinoPi 实板确认 H77x ROM UART ISP：`/dev/ttyUSB1`、115200 8E1、GETID `44495764FFFFFFFF`，并通过 `tos.py flash` 对 CNVM 完成擦除、写入和逐字节回读。外部 OSPI 的配置字节与 pin record 已按厂商 CLI 默认路径准备，但仍待实板写入回读验收；不能据此认为 UART 外片路径已可用。布局绑定驱动的 GD25Q64E OSPI 运行时协议层现含 JEDEC、读取、页编程和 4 KiB 擦除，以及主机模型测试；这些 NOR 写擦 API 尚未接入 TKL Flash/backend，也尚未在目标板验证，调用不得视为硬件验收。CNVM KV 读写擦代码和主机测试已完成，但目标板 KV 写擦及缓存行为尚未验证；OTA 流程仍未实现。`tos.py build` 生成自包含 QIO 打包固件、ELF、MAP 和布局报告，并执行静态布局校验。历史设备运行和 DFU 状态见下方既有记录。
+截至 2026 年 11 月 6 日，当前实现覆盖主仓构建集成、原厂启动与驱动依赖、FreeRTOS、日志、TKL 线程/内存/互斥锁/信号量/队列/时间、生成布局表驱动的 Flash 地址路由、硬件熵采集 helper、UART AT 接收解析器和独立事务状态机。布局 manifest 绑定 board/chip、布局摘要、ELF/BIN 名称和 digest；构建会把 ELF、CNVM 内部镜像、报告、ECNVM 及显式外部 payload 打进自包含 QIO 交付固件，flash bridge 烧录前重新解析当前布局并复核镜像。CNVM 有受限 DFU/SWD/UART ROM ISP 写入路径，DFU 与 SWD 均已支持 CNVM+ECNVM 双区域写入；GinoPi 外部 NOR 有基于 SRAM loader 的 SWD 写入路径。2026 年 10 月 20 日已在 GinoPi 实板确认 H77x ROM UART ISP：`/dev/ttyUSB1`、115200 8E1、GETID `44495764FFFFFFFF`，并通过 `tos.py flash` 对 CNVM 完成擦除、写入和逐字节回读。外部 OSPI 的配置字节与 pin record 已按厂商 CLI 默认路径准备，但仍待实板写入回读验收；不能据此认为 UART 外片路径已可用。布局绑定驱动的 GD25Q64E OSPI 运行时协议层现含 JEDEC、读取、页编程和 4 KiB 擦除，以及主机模型测试；这些 NOR 写擦 API 尚未接入 TKL Flash/backend，也尚未在目标板验证，调用不得视为硬件验收。CNVM KV 读写擦代码和主机测试已完成，但目标板 KV 写擦及缓存行为尚未验证；H779VW 内部 A/B 乒乓 OTA 基础路径已实现：`tkl_ota` 写入非运行槽并提交双扇区 metadata，bootloader 校验待启动槽向量；每次 OTA 只传输目标 A 或 B 的单槽固件。`tos.py build` 同时生成 QIO、ELF、MAP、A/B OTA 包和布局报告，并执行静态布局校验。历史设备运行和 DFU 状态见下方既有记录。
 
 此前 H77 曾运行通用 `examples/system/os_thread/`。当时用户复位后，通过 H77 UART1 以 115200 8N1 捕获到 `GD32H77D GinoPi`、FreeRTOS 11.2.0、CPU/CPUID、`Project name: os_thread`、`example_task` 创建、5 次 worker 输出以及 TAL 线程删除路径。相邻 worker 行的 host monotonic 间隔为 2.0031–2.0037 秒；删除日志后继续监听 17.84 秒，没有新字节或 PANIC/HardFault。Raw 日志和逐行时间见[os_thread 历史运行证据](../../.cache/gino-validation/h77-os-thread-20261019T025510Z/runtime-verification.json)，raw 3424 字节 SHA256 为 `4378c49108660a983c6067b3cfd98c67aeb0df323335ce3dd57ec01e680dd36e`。这仅验证当时运行镜像的启动、worker 休眠周期和线程删除路径，不证明 heap 无泄漏、长稳或完整 OS/外设验收。此前 `sample_project` 首次启动记录见[历史运行证据](../../.cache/gino-validation/h77-standard-sample-20261019T023008Z/runtime-observation-20261019T024529Z/observation.json)。
 
@@ -17,7 +17,7 @@ VW553 时直接使用 [START 配套 VW553 固件](../../boards/GD32H77X/GD32H779
 
 首个功能验收版本必须同时支持 BLE 配网、Wi-Fi AP 配网、STA 联网和涂鸦云激活。当前 bring-up 配置关闭尚未实现的无线和外设 TKL，构建会明确拒绝启用这些能力；这只是分阶段启动配置，不改变功能验收范围。
 
-当前 CNVM KV 的布局驱动读、写、擦代码及主机测试已具备，但尚未在目标板验证 KV 写擦和缓存行为；UF/KV_DATA 信息仅在对应读写擦 backend 全部可用时公布。其余未实现项包括 TKL OTA 下载/安装/回滚、TKL 远程 Socket、Wi-Fi 与 BLE TKL、两种配网、STA 联网、云激活、显示/触摸。UART ROM ISP 的外部 NOR 写入依赖当前 manifest 描述的设备绑定，以及板级提供并核实的逐设备 OSPI profile；包验证通过本身不会让任意布局设备获得写入能力。GinoPi 已核实 UART ROM ISP 的 GETID `44495764FFFFFFFF`，但 UART CNVM 完整读回尚待复验，也没有已核实的 UART OSPI profile，因此其 UART NOR 写入尚不可用。布局中存在 OTA staging 和 metadata 分区不代表 OTA 更新能力已实现。`tkl_system_get_random()` 使用硬件 TRNG helper 并 fail-closed；启动失败诊断会保留错误阶段和受限寄存器快照，不含随机数据，根因和实板TRNG验收仍待确认。根据 GinoPi 原理图中外部 VCORE 稳压器供电及 SMPS 电感未装配的证据，当前编译显式选择 `SEL_PMU_SMPS_MODE=PMU_BYPASS`；实板冷启动和核心电压仍未验证。
+当前 CNVM KV 的布局驱动读、写、擦代码及主机测试已具备，但尚未在目标板验证 KV 写擦和缓存行为；UF/KV_DATA 信息仅在对应读写擦 backend 全部可用时公布。其余未实现项包括 OTA 运行期健康确认/第三备份槽、TKL 远程 Socket、Wi-Fi 与 BLE TKL、两种配网、STA 联网、云激活、显示/触摸。UART ROM ISP 的外部 NOR 写入依赖当前 manifest 描述的设备绑定，以及板级提供并核实的逐设备 OSPI profile；包验证通过本身不会让任意布局设备获得写入能力。GinoPi 已核实 UART ROM ISP 的 GETID `44495764FFFFFFFF`，但 UART CNVM 完整读回尚待复验，也没有已核实的 UART OSPI profile，因此其 UART NOR 写入尚不可用。H779VW 的 A/B 槽和 metadata 已接入通用 OTA 路径；其他容量或未声明 `ecnvm_staging` 的布局仍不自动具备乒乓能力。`tkl_system_get_random()` 使用硬件 TRNG helper 并 fail-closed；启动失败诊断会保留错误阶段和受限寄存器快照，不含随机数据，根因和实板TRNG验收仍待确认。根据 GinoPi 原理图中外部 VCORE 稳压器供电及 SMPS 电感未装配的证据，当前编译显式选择 `SEL_PMU_SMPS_MODE=PMU_BYPASS`；实板冷启动和核心电压仍未验证。
 
 ## 2026-10-19 回归记录
 
@@ -263,7 +263,7 @@ TuyaOpen 默认 backend 可来自芯片配置或可选的板级 `platform_config
 
 ### H779 的 CNVM + ECNVM 双区执行
 
-`GD32H779V_START` 和 `GD32H779I_DESK_BUDDY` 使用 7 MiB `ecnvm_code` 分区和末尾 512 KiB `kv` 分区。只要当前布局声明 `ecnvm_code`，平台就自动把应用 `.text/.rodata` 链接到 `0x08200000` 起的 ECNVM；boot table、向量表和 RAM 初始化数据装载段仍保留在 CNVM，KV 位于独立的 Data ECNVM1 `[0x08900000,0x08980000)`。QIO 固件同时携带 CNVM 启动镜像和独立 ECNVM 应用 payload。SWD/DFU bridge 只按 ECNVM 代码区擦写并强制回读，再写 CNVM；不会写 KV。该布局必须使用完整 QIO 固件；`tos.py flash --no-verify` 不会关闭 ECNVM 回读。
+`GD32H779V_START` 和 `GD32H779I_DESK_BUDDY` 使用两个 3.5 MiB ECNVM 槽 （`ecnvm_code`/`ecnvm_staging`）和末尾 512 KiB `tuya` 父分区。只要当前布局声明 `ecnvm_code`，平台就自动把应用 `.text/.rodata` 链接到 `0x08200000` 起的 ECNVM；boot table、向量表和 RAM 初始化数据装载段仍保留在 CNVM，KV 位于独立的 Data ECNVM1 `[0x08900000,0x08980000)`。QIO 固件同时携带 CNVM 启动镜像和独立 ECNVM 应用 payload。SWD/DFU bridge 只按 ECNVM 代码区擦写并强制回读，再写 CNVM；不会写 KV。该布局必须使用完整 QIO 固件；`tos.py flash --no-verify` 不会关闭 ECNVM 回读。
 
 2026-10-29 已在 H779VW 实板验证：当前镜像 CNVM 71,276 字节、ECNVM 433,652 字节，reset entry 为 `0x08200b45`，设备从 ECNVM 启动。ECNVM KV runtime 4 KiB page erase、8 B 最小/32 B burst program、AXI SRAM resident 执行和回读路径已实现；`ecnvm_kv_selftest run` 在 `0x08977000` reserved 页完成擦除、32 B 编程、回读比较/CRC 和最终擦除并 PASS。通过 `tal_cli auth` 写入 ECNVM KV 后，复位前后两次 `auth-read` 均读取成功。OTA 下载、安装、回滚仍单独保持未实现，不能据此宣称在线升级或完整网络验收已可用。
 
@@ -363,7 +363,7 @@ GD32H779V_START 的 board override 使用以下专用布局。NVMC 头文件同�
 | 区域 | 地址与大小 | 说明 |
 | --- | --- | --- |
 | `ecnvm_code` | `[0x08200000,0x08900000)`，7 MiB | `.text/.rodata` 可执行负载；SWD 烧录上限严格为 7 MiB |
-| `kv` | `[0x08900000,0x08980000)`，512 KiB | Data ECNVM1；runtime 4 KiB 页擦除、8/32 B 编程 |
+| `tuya` | `[0x08900000,0x08980000)`，512 KiB | Data ECNVM1 KV 父分区；runtime 4 KiB 页擦除、8/32 B 编程 |
 | `tuya_uf` | `[0x08900000,0x08940000)`，256 KiB | Tuya UF 子区 |
 | `tuya_kv_data` | `[0x08940000,0x08950000)`，64 KiB | 授权及 KV 数据 |
 | `tuya_kv_key` | `[0x08950000,0x08951000)`，4 KiB | KV key |

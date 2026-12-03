@@ -36,6 +36,7 @@ def render(layout: dict, output: Path,
         boot_table_assert = (
             'ASSERT(SIZEOF(.boot_table) == 8, '
             '"boot table must contain SP and reset entry")')
+    text = text.replace("@GD32H77X_LINKER_MEMORY_INCLUDE@", "gd32h77x_memory.ldinc")
     text = text.replace("@CNVM_TEXT_INPUTS@", cnvm_text)
     text = text.replace("@ECNVM_OUTPUT_SECTIONS@", ecnvm_sections)
     text = text.replace("@GD32H77X_LINKER_VECTOR_BASE@", vector_base)

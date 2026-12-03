@@ -22,39 +22,36 @@ platform/GD32H77X/tests/fixtures/boards/GD32H77X/GD32H77D_TEST_BOARD/platform_co
 
 ## 平台默认布局
 
-当前纯片内 fallback 的布局如下。所有地址区间均为半开区间 `[start,end)`；这是一份 OTA-capable 分区布局，不代表 OTA 软件流程已验收：
+全部 16 个 canonical target 的默认 CSV 已统一为本文配套模板，详见
+[GD32H77X 默认分区模板](default-partition-template.md)。当前片内可执行 ECNVM 的产品
+按 77E 风格提供 CNVM/ECNVM 双槽、64 KiB scratch、128 KiB metadata 和 ECNVM 尾部
+512 KiB KV：
 
-| 扇区 | 分区 | CNVM 地址 | 容量 | 用途 |
-| --- | --- | --- | ---: | --- |
-| S0 | boot | `[0x08000000,0x08010000)` | 64 KiB | 启动入口与 bootloader；boot 代码、常量及初始化数据装载映像须在 64 KiB Flash 预算内，栈/缓冲另计 RAM |
-| S1–S13 | primary | `[0x08010000,0x080E0000)` | 832 KiB | 固定应用执行槽，向量表起点保持 `0x08010000` |
-| S14–S26 | OTA staging | `[0x080E0000,0x081B0000)` | 832 KiB | 完整 app-only 更新包暂存 |
-| S27 | OTA scratch | `[0x081B0000,0x081C0000)` | 64 KiB | 逐扇区安全交换的临时区 |
-| S28–S29 | OTA metadata | `[0x081C0000,0x081E0000)` | 128 KiB | 双扇区状态 journal、事务和恢复状态 |
-| S30–S31 | KV | `[0x081E0000,0x08200000)` | 128 KiB | Tuya KV 区域；KV 模块未启用，Flash 写入/擦除未实现 |
+- 2 MiB CNVM + 7.5 MiB ECNVM：`832K/832K` CNVM 双槽，`3584K/3584K` ECNVM 双槽。
+- 2 MiB CNVM + 3.5 MiB ECNVM：`832K/832K` CNVM 双槽，`1536K/1536K` ECNVM 双槽。
+- 1.625 MiB CNVM、无片内 ECNVM：保留 `512K/512K` CNVM 双槽和尾部 384 KiB
+  `tuya` 父分区；
+  由于缺少 ECNVM staging，当前双介质单 UG OTA 不可用，policy 为
+  `planned_not_implemented`。
 
-总量为 32×64 KiB=2 MiB。primary/staging 各 832 KiB。64 KiB bootloader 是容量预算，必须用最终 map 验证；还需验证 H77x NVMC 擦写期间的执行位置和 cache 约束，必要路径按原厂要求移至 RAM。应用容量须结合启用的功能和最终链接结果评估。
-
-完整工厂镜像可以包含 boot 与 primary，不能覆盖 staging、scratch、metadata、KV；OTA 网络包只承载 app-only payload，不包含启动表、bootloader、启动间隙或 KV。有效 OTA payload 上限统一为：
-
-```text
-min(primary_payload_max,
-    staging_size - slot_header - slot_metadata - alignment_padding)
-```
-
-不能把 staging 分区总字节数直接当成可下载 payload 上限。
+板级 `partitions.csv` 仍会整份覆盖芯片默认。override 必须保持 primary/staging 等大、
+ECNVM code/staging 等大、scratch/metadata 存在，并通过 resolver 和镜像校验。有效
+OTA payload 上限必须按实际链接结果和槽容量计算，不能直接把分区总容量当成可下载
+payload 上限。
 
 ## GD32H779VW ECNVM / KV 布局
 
 GD32H77x 用户手册表 7-1 和本机 `gd32h77x_78x_nvmc.h` 给出 7.5 MiB ECNVM：
 `Data ECNVM0`、`Bank1`、`Bank0` 位于 `0x08200000–0x088FFFFF`，独立
 `Data ECNVM1` 位于 `0x08900000–0x0897FFFF`，大小 512 KiB。当前应用代码从
-DECNVM0 开始，KV 使用最后的 DECNVM1，因此布局为：
+DECNVM0 开始，KV 使用最后的 DECNVM1。H779VW 内部乒乓升级把 7 MiB
+代码区拆成两个 3.5 MiB 槽，任一新固件只写非运行槽：
 
 | 分区/子区 | CPU 地址 | 大小 | runtime 几何 |
 | --- | --- | ---: | --- |
-| `ecnvm_code` | `[0x08200000,0x08900000)` | 7 MiB | SWD 64 KiB FlashDevice 擦除，32 B program |
-| `kv` | `[0x08900000,0x08980000)` | 512 KiB | 4 KiB page erase，8 B 最小编程，32 B 突发事件 |
+| `ecnvm_code` (A) | `[0x08200000,0x08580000)` | 3.5 MiB | 4 KiB page erase，8/32 B program |
+| `ecnvm_staging` (B) | `[0x08580000,0x08900000)` | 3.5 MiB | 4 KiB page erase，8/32 B program |
+| `tuya` | `[0x08900000,0x08980000)` | 512 KiB | 4 KiB page erase，8 B 最小编程，32 B 突发事件 |
 | `tuya_uf` | `0x08900000` | 256 KiB | 4 KiB |
 | `tuya_kv_data` | `0x08940000` | 64 KiB | 4 KiB |
 | `tuya_kv_key` | `0x08950000` | 4 KiB | 4 KiB |
@@ -63,10 +60,11 @@ DECNVM0 开始，KV 使用最后的 DECNVM1，因此布局为：
 | `tuya_kv_protect` | `0x08975000` | 8 KiB | 4 KiB |
 | reserved test | `0x08977000` | 4 KiB | 只允许 `ecnvm_kv_selftest run` |
 
-`ecnvm_code` 的 SWD 烧录几何与 runtime KV 几何分开登记：SWD 使用 vendor
-`ECNVM_7M_512K.FLM` 的 64 KiB sector，KV 使用 `NVMC_ECNVM_CTL.PER` 的 4 KiB
-页擦除和 `NVMC_PERFCTL.ECNVM_PG_SZ` 的 8/32 B 编程。因此 `tos.py flash` 不会
-把 4 KiB runtime 几何误当成代码烧录页，也不会越过 `0x08900000` 进入 KV。
+ECNVM 代码页的 runtime、SWD 与 KV 几何分别登记：SWD 使用 vendor
+`ECNVM_7M_512K.FLM` 的 64 KiB sector，runtime 使用
+`NVMC_ECNVM_CTL.PER` 的 4 KiB 页擦除和 `NVMC_PERFCTL.ECNVM_PG_SZ` 的
+8/32 B 编程，KV 保持 ECNVM1 的独立 4 KiB 子区。因此 `tos.py flash` 不会
+把 runtime 页误当成代码烧录页，也不会越过 `0x08900000` 进入 KV。
 
 擦除/编程期间，执行代码必须位于 AXI SRAM `0x24000000–0x240BFFFF`、关闭中断、
 先复制源数据到该 AXISRAM，并在 BUSY 清零前不得访问 ECNVM。写入源范围由生成
@@ -81,11 +79,27 @@ resolver 将两份 CSV 与器件 registry 归一化为 resolved manifest，并�
 
 linker 和 startup 只使用真实 CPU 映射、可执行的物理 region；存储 logical address 是软件地址，不是 CPU 地址，不可 cast 成指针。需要逻辑地址时，由平台为 partition 定义明确、不冲突的 logical window，adapter 将 logical range 翻译为 `device + device_offset`。布局报告中保留 region/device 的物理 offset 和 CPU mapping（若存在）两种概念。
 
-Tuya `tkl_flash_*` 使用 32 位 logical `addr`；`TUYA_FLASH_PARTITION_T` 用 `start_addr + offset` 描述分区。router 对完整 logical range 做溢出、分区边界、alignment 和所有 segment/backend 预检，再按 segment 拆分路由。因此单一 logical partition 可描述多个 device。当前 CNVM 读取以及布局绑定的 ECNVM KV 读/写/擦路由已接入；外部 NOR 和 OTA 操作仍不可用。任何路径都不把 logical window cast 为指针。`get_one_type_info` 只报告读写擦能力均已实现的 UF/KV 分区。Linker 永远不消费 logical window。
+Tuya `tkl_flash_*` 使用 32 位 logical `addr`；`TUYA_FLASH_PARTITION_T` 用 `start_addr + offset` 描述分区。router 对完整 logical range 做溢出、分区边界、alignment 和所有 segment/backend 预检，再按 segment 拆分路由。因此单一 logical partition 可描述多个 device。当前 CNVM 读取以及布局绑定的 ECNVM KV 读/写/擦路由已接入；外部 NOR
+仍按板级显式 payload 处理。任何路径都不把 logical window cast 为指针。
+`get_one_type_info` 只报告读写擦能力均已实现的 UF/KV 分区。Linker 永远不消费
+logical window。
 
-OTA staging、metadata、scratch 和 backup 分区目前只是布局声明。OTA TKL、下载、bootloader 安装、trial、回滚、掉电恢复、签名认证与 anti-rollback 均未实现或验证；分区存在不代表 OTA 更新能力已实现。
+H779VW 已实现内部乒乓 OTA 基础路径：`boot` 是可保留的 bootloader，
+`primary/staging` 为 CNVM 双槽，`ecnvm_code/ecnvm_staging` 为 ECNVM 双槽，
+`metadata` 使用两个 64 KiB 扇区保存原子状态。`tkl_ota` 只接受完整槽镜像，
+包内 `target_slot` 必须指向非运行槽；写入和 CRC 校验全部成功后，才写 READY
+metadata 并复位。bootloader 优先启动待验证槽；待验证镜像向量非法时继续启动
+旧槽。OTA 不改写 bootloader 和旧槽，因此下载、擦写或 metadata 提交阶段掉电
+都不会破坏旧固件。H77 的 A/B 槽地址不同，但云端只发布一个
+`<project>_UG_<version>.bin`，其中包含 A 槽基础镜像和 A→B 紧凑补丁；当前运行 A
+时生成 B，当前运行 B 时直接使用 A 基础镜像完成回程。具体格式与验收见
+[GD32H77X 单文件内部乒乓 OTA](ota-pingpong.md)。
 
-KV 几何同样要验证：当前 `tal_kv.c` 将 `block_size` 用作 littlefs 的 read/prog/block/cache size。CNVM 64 KiB erase 与 NOR 4 KiB erase 并不自动兼容现有 KV 配置。存在外部 NOR 也不代表 KV/FS 已可用。
+`tuya` 是 KV 父分区，resolver 将它识别为 `kv` role；六个 `tuya_*` 子区必须全部位于
+该父分区内。片内 ECNVM 使用 4 KiB 擦除，可采用标准
+256/64/4/16/128/8 KiB 子区；无 ECNVM 的 CNVM 型号使用 64 KiB 擦除，因此使用
+384 KiB 父分区和六个各 64 KiB 的子区。KV 几何仍必须结合 `tal_kv.c` 和实际链接结果
+验证，存在外部 NOR 也不代表 KV/FS 已可用。
 
 ## 构建、产物与烧录
 

@@ -11,11 +11,19 @@
 #include "gd32h77x_cnvm.h"
 #include "gd32h77x_ecnvm.h"
 #include "gd32h77x_status.h"
+#include "gd32h77x_upgrade.h"
 
 extern void app_entry(void *argument);
+extern uint32_t __vector_base[];
 
 int main(void)
 {
+    /* SystemInit uses the vendor CNVM base.  OTA slot B is linked at a
+     * different CNVM offset, so install the linker-selected vector base
+     * before any interrupt or RTOS code can run. */
+    SCB->VTOR = (uint32_t)(uintptr_t)__vector_base;
+    __DSB();
+    __ISB();
     /* The boot flow used by packaged images can enter main() without running
      * the application's SystemInit(), so enable CP10/CP11 here as well.  The
      * newlib routines referenced by logging contain VFP instructions. */
@@ -33,6 +41,9 @@ int main(void)
     SCB_EnableICache();
 #endif
     gd32h77x_platform_init();
+    if (gd32h77x_upgrade_init() != GD32H77X_STATUS_OK) {
+        gd32h77x_platform_panic("upgrade initialization failed");
+    }
     if (gd32h77x_cnvm_init() != GD32H77X_STATUS_OK) {
         gd32h77x_platform_panic("CNVM initialization failed");
     }

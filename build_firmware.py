@@ -15,6 +15,24 @@ def _layout_has_ecnvm_code(layout_path):
     return isinstance(entry, dict) and int(entry.get("size_bytes", 0)) > 0
 
 
+def _layout_has_pingpong(layout_path):
+    layout = json.loads(Path(layout_path).read_text(encoding="utf-8"))
+    entry = layout.get("layout", {}).get("partitions", {}).get("ecnvm_staging")
+    return isinstance(entry, dict) and int(entry.get("size_bytes", 0)) > 0
+
+
+def _layout_deltas(layout_path):
+    layout = json.loads(Path(layout_path).read_text(encoding="utf-8"))
+    partitions = layout["layout"]["partitions"]
+    cnvm_delta = (int(partitions["staging"]["logical_base"]) -
+                  int(partitions["primary"]["logical_base"]))
+    ecnvm_delta = (int(partitions["ecnvm_staging"]["logical_base"]) -
+                   int(partitions["ecnvm_code"]["logical_base"]))
+    if cnvm_delta <= 0 or ecnvm_delta <= 0:
+        raise ValueError("ping-pong slot bases must increase from A to B")
+    return cnvm_delta, ecnvm_delta
+
+
 def make_package_command(python, package_script, resolved_layout,
                          report, elf, internal_bin, output, external_csv,
                          ecnvm_bin=None):
@@ -41,6 +59,7 @@ def main():
     build = parameters.parent / "gd32h77x"
     if args.command == "clean":
         shutil.rmtree(build, ignore_errors=True)
+        shutil.rmtree(parameters.parent / "gd32h77x_slot_b", ignore_errors=True)
         build_params = parameters / "build_param.json"
         if build_params.is_file():
             try:
@@ -93,6 +112,27 @@ def main():
         verify_command.extend(["--ecnvm-bin", str(ecnvm_bin), "--ecnvm-enabled"])
     subprocess.run(verify_command, check=True)
 
+    pingpong_enabled = _layout_has_pingpong(resolved_layout)
+    build_b = parameters.parent / "gd32h77x_slot_b"
+    report_b = build_b / "firmware.layout.json"
+    if pingpong_enabled:
+        shutil.rmtree(build_b, ignore_errors=True)
+        subprocess.run(["cmake", "-S", str(root), "-B", str(build_b), "-G", "Ninja",
+                        f"-DBUILD_PARAM_PATH={parameters}", f"-DTOS_PYTHON={sys.executable}",
+                        f"-DGD32H77X_PROJECT_CONTEXT={project_context}",
+                        f"-DCMAKE_TOOLCHAIN_FILE={root / 'toolchain_file.cmake'}",
+                        "-DGD32H77X_OTA_LINK_SLOT=B"], check=True)
+        subprocess.run(["cmake", "--build", str(build_b), "--parallel", "4"], check=True)
+        verify_b = [sys.executable,
+                    str(root / "gd32h77x_os/tools/firmware/verify_image.py"),
+                    str(build_b / "firmware.elf"), str(build_b / "firmware.bin"),
+                    "--resolved-layout", str(resolved_layout),
+                    "--slot", "b", "--output", str(report_b)]
+        if ecnvm_enabled:
+            verify_b.extend(["--ecnvm-bin", str(build_b / "ecnvm_code.bin"),
+                             "--ecnvm-enabled"])
+        subprocess.run(verify_b, check=True)
+
     output.mkdir(parents=True, exist_ok=True)
     debug_output = output / "debug"
     shutil.rmtree(debug_output, ignore_errors=True)
@@ -103,6 +143,14 @@ def main():
             output / elf_name,
             output / f"{project_name}_{project_version}.map",
             output / f"{project_name}_{project_version}.layout.json",
+            output / f"{project_name}_OTA_A_{project_version}.bin",
+            output / f"{project_name}_OTA_B_{project_version}.bin",
+            output / f"{project_name}_UG_{project_version}.bin",
+            output / f"{project_name}_slot_b_{project_version}.elf",
+            output / f"{project_name}_slot_b_{project_version}.map",
+            output / f"{project_name}_slot_b_{project_version}.layout.json",
+            output / f"{project_name}_slot_b_cnvm.bin",
+            output / f"{project_name}_slot_b_ecnvm.bin",
             output / ecnvm_name):
         stale.unlink(missing_ok=True)
     for extension in ("elf", "map"):
@@ -114,6 +162,42 @@ def main():
         report_data = json.loads(report_output.read_text())
         report_data["mapped_payloads"][0]["file"] = ecnvm_name
         report_output.write_text(json.dumps(report_data, indent=2) + "\n")
+
+    if pingpong_enabled:
+        # A/B slot images are private build intermediates. The only OTA artifact
+        # exposed to the cloud/build output is one portable A-base/B-target UG.
+        union_work = build / "ota-union"
+        shutil.rmtree(union_work, ignore_errors=True)
+        union_work.mkdir(parents=True)
+        slot_script = root / "gd32h77x_os/tools/firmware/ota_image.py"
+        slot_images = {}
+        for slot, slot_build in (("a", build), ("b", build_b)):
+            slot_output = union_work / f"slot_{slot}.bin"
+            slot_report = union_work / f"slot_{slot}.json"
+            subprocess.run([
+                sys.executable, str(slot_script),
+                "--resolved-layout", str(resolved_layout),
+                "--firmware-bin", str(slot_build / "firmware.bin"),
+                "--ecnvm-bin", str(slot_build / "ecnvm_code.bin"),
+                "--slot", slot,
+                "--output", str(slot_output),
+                "--report", str(slot_report),
+            ], check=True)
+            slot_images[slot] = slot_output
+
+        cnvm_delta, ecnvm_delta = _layout_deltas(resolved_layout)
+        ota_name = f"{project_name}_UG_{project_version}.bin"
+        ota_report = debug_output / f"{project_name}_UG_{project_version}.json"
+        subprocess.run([
+            sys.executable,
+            str(root / "gd32h77x_os/tools/firmware/ota_union_image.py"),
+            "--base-a", str(slot_images["a"]),
+            "--target-b", str(slot_images["b"]),
+            "--output", str(output / ota_name),
+            "--report", str(ota_report),
+            f"--cnvm-delta={cnvm_delta:#x}",
+            f"--ecnvm-delta={ecnvm_delta:#x}",
+        ], check=True)
 
     # QIO is the complete TuyaOpen delivery artifact for this platform. Keep a
     # correctly named temporary raw image because the package report binds the

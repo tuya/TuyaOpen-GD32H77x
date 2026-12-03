@@ -31,6 +31,12 @@ enum {
 #define GD32H77X_CNVM_ERROR_FLAGS \
     (NVMC_CNVM_STAT_WPERR | NVMC_CNVM_STAT_PGSERR | NVMC_CNVM_STAT_RPERR | \
      NVMC_CNVM_STAT_RSERR)
+#define GD32H77X_ECNVM_STATUS_FLAGS \
+    (NVMC_ECNVM_STAT_ENDF | NVMC_ECNVM_STAT_WPERR | NVMC_ECNVM_STAT_PGSERR | \
+     NVMC_ECNVM_STAT_RPERR | NVMC_ECNVM_STAT_RSERR)
+#define GD32H77X_ECNVM_ERROR_FLAGS \
+    (NVMC_ECNVM_STAT_WPERR | NVMC_ECNVM_STAT_PGSERR | NVMC_ECNVM_STAT_RPERR | \
+     NVMC_ECNVM_STAT_RSERR)
 
 static volatile uint32_t s_initialized;
 
@@ -56,14 +62,18 @@ static int gd32h77x_cnvm_execute_ram(uint32_t address, const uint8_t *source,
     __DSB();
     __ISB();
 
-    /* Repeat the option-byte check after entering SRAM and masking IRQs. */
-    if ((NVMC_OBREPCTL_EFT & NVMC_OBREPCTL_EFT_DIEEN) != 0U) {
-        result = GD32H77X_CNVM_RAM_UNSUPPORTED;
-        goto restore_interrupts;
-    }
+    /* DIEEN mirrors CNVM programming into the configured ECNVM integrity
+     * area. The vendor sequence therefore waits for both controllers and
+     * validates both status registers. */
+    const bool integrity_mode =
+        (NVMC_OBREPCTL_EFT & NVMC_OBREPCTL_EFT_DIEEN) != 0U;
 
     /* Do not leave SRAM until any earlier CNVM operation has completed. */
     while ((NVMC_CNVM_STAT & NVMC_CNVM_STAT_BUSY) != 0U) {
+    }
+    if (integrity_mode && command == GD32H77X_CNVM_COMMAND_PROGRAM) {
+        while ((NVMC_ECNVM_STAT & NVMC_ECNVM_STAT_BUSY) != 0U) {
+        }
     }
 
     control = NVMC_CNVM_CTL;
@@ -76,6 +86,11 @@ static int gd32h77x_cnvm_execute_ram(uint32_t address, const uint8_t *source,
         uint32_t flag_status = NVMC_CNVM_STAT;
         NVMC_CNVM_STAT = (flag_status & ~GD32H77X_CNVM_STATUS_FLAGS) |
                          GD32H77X_CNVM_STATUS_FLAGS;
+        if (integrity_mode && command == GD32H77X_CNVM_COMMAND_PROGRAM) {
+            flag_status = NVMC_ECNVM_STAT;
+            NVMC_ECNVM_STAT = (flag_status & ~GD32H77X_ECNVM_STATUS_FLAGS) |
+                              GD32H77X_ECNVM_STATUS_FLAGS;
+        }
 
         if (command == GD32H77X_CNVM_COMMAND_PROGRAM) {
             NVMC_CNVM_CTL |= NVMC_CNVM_CTL_PG;
@@ -120,6 +135,10 @@ static int gd32h77x_cnvm_execute_ram(uint32_t address, const uint8_t *source,
         }
         while ((NVMC_CNVM_STAT & NVMC_CNVM_STAT_BUSY) != 0U) {
         }
+        if (integrity_mode && command == GD32H77X_CNVM_COMMAND_PROGRAM) {
+            while ((NVMC_ECNVM_STAT & NVMC_ECNVM_STAT_BUSY) != 0U) {
+            }
+        }
 
         control = NVMC_CNVM_CTL;
         control &= ~(NVMC_CNVM_CTL_PG | NVMC_CNVM_CTL_SER | NVMC_CNVM_CTL_START);
@@ -131,6 +150,18 @@ static int gd32h77x_cnvm_execute_ram(uint32_t address, const uint8_t *source,
                              GD32H77X_CNVM_ERROR_FLAGS;
             result = GD32H77X_CNVM_RAM_ERROR;
             break;
+        }
+
+        if (integrity_mode && command == GD32H77X_CNVM_COMMAND_PROGRAM) {
+            status = NVMC_ECNVM_STAT;
+            if ((status & GD32H77X_ECNVM_ERROR_FLAGS) != 0U) {
+                NVMC_ECNVM_STAT = (status & ~GD32H77X_ECNVM_STATUS_FLAGS) |
+                                  GD32H77X_ECNVM_ERROR_FLAGS;
+                result = GD32H77X_CNVM_RAM_ERROR;
+                break;
+            }
+            status &= ~GD32H77X_ECNVM_STATUS_FLAGS;
+            NVMC_ECNVM_STAT = status | NVMC_ECNVM_STAT_ENDF;
         }
 
         status &= ~GD32H77X_CNVM_STATUS_FLAGS;
@@ -240,10 +271,6 @@ gd32h77x_status_t gd32h77x_cnvm_program(uint32_t address, const uint8_t *source,
     if ((NVMC_CNVM_STAT & NVMC_CNVM_STAT_BUSY) != 0U) {
         return GD32H77X_STATUS_NOT_READY;
     }
-    if ((NVMC_OBREPCTL_EFT & NVMC_OBREPCTL_EFT_DIEEN) != 0U) {
-        return GD32H77X_STATUS_UNSUPPORTED;
-    }
-
     const int result = gd32h77x_cnvm_execute_ram(
         address, source, size, GD32H77X_CNVM_COMMAND_PROGRAM,
         device->program_bytes, device->erase_bytes);
@@ -269,10 +296,6 @@ gd32h77x_status_t gd32h77x_cnvm_erase(uint32_t address, uint32_t size)
     if ((NVMC_CNVM_STAT & NVMC_CNVM_STAT_BUSY) != 0U) {
         return GD32H77X_STATUS_NOT_READY;
     }
-    if ((NVMC_OBREPCTL_EFT & NVMC_OBREPCTL_EFT_DIEEN) != 0U) {
-        return GD32H77X_STATUS_UNSUPPORTED;
-    }
-
     const int result = gd32h77x_cnvm_execute_ram(
         address, NULL, size, GD32H77X_CNVM_COMMAND_ERASE,
         device->program_bytes, device->erase_bytes);

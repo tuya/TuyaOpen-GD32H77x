@@ -508,7 +508,7 @@
       ],
       "default_backend_status": "implemented",
       "vendor_algorithm": "GD32H77x_78x_CNVM_2M.FLM",
-      "evidence": "GigaDevice.GD32H77x_78x_DFP.0.6.1.pdsc device GD32H77DIW; gd32h77x_78x_nvmc.h CNVM geometry; runtime KV implementation uses an AXI SRAM command routine and rejects DIEEN mode"
+      "evidence": "GigaDevice.GD32H77x_78x_DFP.0.6.1.pdsc device GD32H77DIW; gd32h77x_78x_nvmc.h CNVM geometry; runtime flash commands are AXI SRAM resident"
     },
     "GD32H77DIW_ECNVM": {
       "kind": "flash",

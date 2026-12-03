@@ -1286,6 +1286,7 @@ def _flash_swd(config, report, image, port, start, limit, capacity, logger,
             try:
                 ecnvm_payload = Path(padded_ecnvm_path).read_bytes()
                 ecnvm_command = [*pyocd, "flash", *common,
+                    "-M", "attach",
                     "-f", config["CONFIG_FLASH_SWD_FREQUENCY_HZ"],
                     "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
                     "-O", "keep_unwritten=false",
@@ -1301,7 +1302,8 @@ def _flash_swd(config, report, image, port, start, limit, capacity, logger,
                 if ret != 0:
                     return {"success": False, "message": f"ECNVM pyOCD flash failed; CNVM was not started: {output or ret}"}
                 ecnvm_readback = isolated / "ecnvm-readback.bin"
-                command = [*pyocd, "commander", *common, "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
+                command = [*pyocd, "commander", *common, "-M", "attach",
+                    "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
                     "-f", config["CONFIG_FLASH_SWD_FREQUENCY_HZ"],
                     "-O", "resume_on_disconnect=false", "--pack", pack, "--target", target,
                     "--probe", probe_id, "--no-wait", "--command",
@@ -1318,6 +1320,7 @@ def _flash_swd(config, report, image, port, start, limit, capacity, logger,
         try:
             payload = Path(temp_image).read_bytes()
             command = [*pyocd, "flash", *common,
+                       "-M", "attach",
                        "-f", config["CONFIG_FLASH_SWD_FREQUENCY_HZ"],
                        "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
                        "-O", "keep_unwritten=false",
@@ -1338,6 +1341,7 @@ def _flash_swd(config, report, image, port, start, limit, capacity, logger,
             if _boolean(config, "CONFIG_FLASH_VERIFY", True):
                 readback_path = isolated / "readback.bin"
                 readback_cmd = [*pyocd, "commander", *common,
+                                "-M", "attach",
                                 "-f", config["CONFIG_FLASH_SWD_FREQUENCY_HZ"],
                                 "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
                                 "-O", "resume_on_disconnect=false",

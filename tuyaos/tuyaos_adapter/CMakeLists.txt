@@ -23,6 +23,7 @@ target_include_directories(gd32h77x_tuyaos_adapter_headers INTERFACE
     "${CMAKE_CURRENT_LIST_DIR}/include/bluetooth"
     "${CMAKE_CURRENT_LIST_DIR}/include/init/include"
     "${CMAKE_CURRENT_LIST_DIR}/include/utilities/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../../gd32h77x_os/components/upgrade/include"
 )
 
 if(CONFIG_ENABLE_LIBLWIP STREQUAL "y")
@@ -68,4 +69,5 @@ target_sources(gd32h77x_tuyaos_adapter INTERFACE
 
 target_link_libraries(gd32h77x_tuyaos_adapter INTERFACE
     gd32h77x_tuyaos_adapter_headers
+    gd32h77x_upgrade
 )
