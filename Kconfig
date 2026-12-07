@@ -4,6 +4,26 @@
 # gd32h77x_config.cmake.
 menu "configure platform [GD32H77X]"
 
+menu "RTC"
+
+config ENABLE_GD32H77X_RTC_PCF8563
+    bool "PCF8563 external RTC"
+    default n
+
+config GD32H77X_RTC_I2C_NUM
+    int "PCF8563 I2C controller (0..3)"
+    depends on ENABLE_GD32H77X_RTC_PCF8563
+    range 0 3
+    default 2
+
+config GD32H77X_RTC_I2C_ADDR
+    hex "PCF8563 I2C address"
+    depends on ENABLE_GD32H77X_RTC_PCF8563
+    range 0x08 0x77
+    default 0x51
+
+endmenu
+
 choice
     prompt "Default flashing backend"
     default ENABLE_GD32H77X_FLASH_BACKEND_SWD
@@ -54,6 +74,48 @@ config ENABLE_GD32H77X_POWER_HOLD_ACTIVE_HIGH
     bool "Power hold is active high"
     depends on ENABLE_GD32H77X_POWER_HOLD
     default y
+
+config ENABLE_GD32H77X_CPU_STATS
+    bool "Log FreeRTOS CPU usage"
+    default n
+    help
+      Use the Cortex-M cycle counter for FreeRTOS runtime statistics.
+      The TuyaOpen application entry reports idle and busy time every second.
+
+menu "QSPI LCD timing"
+
+config ENABLE_GD32H77X_QSPI_LCD_SPLIT_CLOCK
+    bool "Use separate single-line and quad-line LCD clocks"
+    default n
+    help
+      Use HXTAL for single-line commands and a separate SPI3 kernel
+      clock for quad-line pixels.
+
+config ENABLE_GD32H77X_QSPI_LCD_PLL1Q
+    bool "Use 400 MHz PLL1Q for the SPI3 LCD pixel clock"
+    depends on ENABLE_GD32H77X_QSPI_LCD_SPLIT_CLOCK
+    default n
+    help
+      Start PLL1 from the existing 25 MHz HXTAL source when PLL1 is
+      unused. If PLL1Q is unavailable, use APB2 with /8.
+
+config GD32H77X_QSPI_LCD_COMMAND_DIV
+    int "HXTAL divider for single-line commands"
+    depends on ENABLE_GD32H77X_QSPI_LCD_SPLIT_CLOCK
+    range 2 256
+    default 2
+    help
+      Must be a power of two from 2 to 256.
+
+config GD32H77X_QSPI_LCD_PIXEL_DIV
+    int "SPI3 kernel clock divider for quad-line pixels"
+    depends on ENABLE_GD32H77X_QSPI_LCD_SPLIT_CLOCK
+    range 8 256
+    default 16
+    help
+      Must be a power of two from 8 to 256. Quad mode forbids /2 and /4.
+
+endmenu
 
 menu "Console UART binding"
 

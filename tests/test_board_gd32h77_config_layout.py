@@ -21,6 +21,7 @@ BOARD_SELECTION_FILES = {
 MANDATORY = set()
 OPTIONAL = {
     "flash_devices.csv", "ospi_profiles.csv", "gd32h77x.config", "partitions.csv",
+    "layout.json",
 }
 
 
@@ -306,9 +307,10 @@ def main() -> int:
         actual_files = {
             path.name for path in chip_dir.iterdir() if path.is_file()
         }
+        optional_files = {"layout.json"}
         for name in sorted(expected_files - actual_files):
             failures.append(f"{canonical}: missing chips/{canonical}/{name}")
-        for name in sorted(actual_files - expected_files):
+        for name in sorted(actual_files - expected_files - optional_files):
             failures.append(f"{canonical}: unexpected chips/{canonical}/{name}")
     forbidden_target_pattern = re.compile(
         r"(?<![A-Za-z0-9_])(?:tuya_|TUYA_|tkl_|tal_|OPRT_|OPERATE_RET)")

@@ -50,7 +50,10 @@ def verify(elf_path, bin_path, resolved_layout_path, bin_name=None, elf_name=Non
     if slot not in ("a", "b"):
         raise ValueError("slot must be a or b")
     resolved = json.loads(Path(resolved_layout_path).read_text())
+    flash_image = resolved.get("layout", {}).get("flash_image", {})
     cnvm_partition_name = "primary" if slot == "a" else "staging"
+    if slot == "a" and flash_image.get("primary_partition") == "boot":
+        cnvm_partition_name = "boot"
     ecnvm_partition_name = "ecnvm_code" if slot == "a" else "ecnvm_staging"
     primary_partition = _partition(resolved, cnvm_partition_name)
     tuya_partition_id = resolved["layout"]["ota_policy"]["kv"]
@@ -102,7 +105,6 @@ def verify(elf_path, bin_path, resolved_layout_path, bin_name=None, elf_name=Non
                             _number(tuya_partition["size_bytes"]) !=
                             _number(kv_device["cpu_base"]) + _number(kv_device["capacity_bytes"])):
             raise ValueError("ECNVM slots must end at the KV partition and KV must end at ECNVM")
-    flash_image = resolved.get("layout", {}).get("flash_image", {})
     if slot == "a":
         vector_partition = flash_image.get("vector_partition", "primary")
     else:
@@ -276,7 +278,7 @@ def verify(elf_path, bin_path, resolved_layout_path, bin_name=None, elf_name=Non
     elf_sha = hashlib.sha256(elf).hexdigest()
     bin_sha = hashlib.sha256(binary).hexdigest()
     allowwrite = []
-    for partition_name in ("boot", cnvm_partition_name):
+    for partition_name in dict.fromkeys(("boot", cnvm_partition_name)):
         item = _partition(resolved, partition_name)
         for segment in item["segments"]:
             logical_base = _number(item["logical_base"]) + _segment_number(segment, "logical_offset")

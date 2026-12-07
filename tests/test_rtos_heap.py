@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+import linker_template
+
 ROOT = Path(__file__).resolve().parents[1]
 OS = ROOT / 'gd32h77x_os'
 HOST = ROOT / 'tests/rtos_heap_host'
@@ -47,10 +49,7 @@ class AllocatorTests(unittest.TestCase):
 @unittest.skipUnless(ARM_GCC, 'ARM_NONE_EABI_GCC or cross compiler in PATH required')
 class LinkerTests(unittest.TestCase):
     def build(self, folder, static_bytes):
-        script = (OS / 'components/startup/gd32h77x_linker.ld.in').read_text()
-        script = script.replace('@CNVM_TEXT_INPUTS@', '*(.text*) *(.rodata*)')
-        script = script.replace('@ECNVM_OUTPUT_SECTIONS@', '')
-        (folder / 'firmware.ld').write_text(script)
+        linker_template.render({}, folder / 'firmware.ld', ecnvm_enabled=False)
         (folder / 'gd32h77x_memory.ldinc').write_text('''MEMORY {
             BOOT (rx) : ORIGIN = 0x08000000, LENGTH = 64K
             CNVM (rx) : ORIGIN = 0x08010000, LENGTH = 64K

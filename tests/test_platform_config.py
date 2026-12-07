@@ -40,6 +40,29 @@ class PlatformConfigTests(unittest.TestCase):
         values["CONFIG_ENABLE_GD32H77X_POWER_HOLD_ACTIVE_HIGH"] = "n"
         self.assertEqual(platform_config.hardware_bindings_from_config(values)["GD32H77X_POWER_HOLD_LEVEL"], "0")
 
+    def test_h77ei_desk_buddy_octal_psram_routes(self):
+        values = platform_config.resolve_config(
+            PLATFORM, "GD32H77EIW",
+            ROOT / "boards/GD32H77X/GD32H77EI_DESK_BUDDY/platform_config/gd32h77x.config")
+        bindings = platform_config.hardware_bindings_from_config(values)
+        self.assertEqual(values["CONFIG_GD32H77X_PSRAM_PROFILE"], "APS6408L-3OBM")
+        self.assertEqual(values["CONFIG_GD32H77X_PSRAM_CLOCK_HZ"], "75000000")
+        self.assertEqual(bindings["GD32H77X_PSRAM_OCTAL"], "1")
+        self.assertEqual(bindings["GD32H77X_PSRAM_OSPIM_PORT"], "0")
+        expected = {
+            "CS": ("G", 6, 10), "SCK": ("F", 10, 9), "DQS": ("C", 5, 10),
+            "IO0": ("F", 8, 10), "IO1": ("F", 9, 10), "IO2": ("F", 7, 10),
+            "IO3": ("D", 3, 8), "IO4": ("D", 4, 10), "IO5": ("D", 5, 10),
+            "IO6": ("D", 6, 10), "IO7": ("D", 7, 10),
+        }
+        for signal, (port, pin, af) in expected.items():
+            prefix = f"GD32H77X_PSRAM_{signal}_GPIO"
+            self.assertEqual(bindings[f"{prefix}_PORT"], f"GPIO{port}")
+            self.assertEqual(bindings[f"{prefix}_PIN"], f"GPIO_PIN_{pin}")
+            self.assertEqual(bindings[f"{prefix}_AF"], f"GPIO_AF_{af}")
+        self.assertEqual(bindings["GD32H77X_PSRAM_RESET_GPIO_PORT"], "GPIOB")
+        self.assertEqual(bindings["GD32H77X_PSRAM_RESET_GPIO_PIN"], "GPIO_PIN_1")
+
     def test_power_hold_cannot_overlap_spi(self):
         values = self.spi_values()
         values["CONFIG_ENABLE_GD32H77X_POWER_HOLD"] = "y"

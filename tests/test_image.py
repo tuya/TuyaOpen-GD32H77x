@@ -18,6 +18,7 @@ class ImageTests(unittest.TestCase):
     resolved_layout = None
     ecnvm_binary = None
     ecnvm_enabled = False
+    vector_address = 0x08010000
 
     @classmethod
     def verify_args(cls):
@@ -37,7 +38,7 @@ class ImageTests(unittest.TestCase):
     def test_actual_image(self):
         result = verify(self.elf, self.binary, self.resolved_layout, **self.verify_args())
         self.assertEqual(result["size"], len(self.raw))
-        self.assertEqual(result["vector_address"], "0x8010000")
+        self.assertEqual(int(result["vector_address"], 16), self.vector_address)
         self.assertEqual(result["binSha256"], result["sha256"])
         self.assertEqual(result["normalizedLayoutDigest"], json.loads(self.resolved_layout.read_text())["normalizedLayoutDigest"])
         self.assertTrue(result["sourceInputs"])
@@ -75,7 +76,11 @@ class ImageTests(unittest.TestCase):
                     verify(bad_elf, self.binary, self.resolved_layout, **self.verify_args())
 
     def test_corrupt_bytes(self):
-        for offset in (0, 4, 100, 0x10000, 0x10000 + 15 * 4, 0x103CC, 0x11000, len(self.raw) - 1):
+        flash_start = json.loads(self.resolved_layout.read_text())["layout"]["flash_image"]["start_address"]
+        flash_start = int(str(flash_start), 0)
+        vectors = self.vector_address - flash_start
+        for offset in (0, 4, 100, vectors, vectors + 15 * 4,
+                       vectors + 0x3CC, vectors + 0x1000, len(self.raw) - 1):
             with self.subTest(offset=hex(offset)):
                 corrupt = bytearray(self.raw)
                 corrupt[offset] ^= 1
@@ -84,7 +89,7 @@ class ImageTests(unittest.TestCase):
                     verify(self.elf, self.copy, self.resolved_layout, **self.verify_args())
 
     def test_truncation(self):
-        for end in (0, 8, 0x10001, len(self.raw) - 1):
+        for end in (0, 8, min(0x10001, len(self.raw) // 2), len(self.raw) - 1):
             with self.subTest(end=end):
                 self.copy.write_bytes(self.raw[:end])
                 with self.assertRaises(ValueError):
@@ -103,10 +108,17 @@ if __name__ == "__main__":
     parser.add_argument("resolved_layout", type=Path)
     parser.add_argument("--ecnvm-bin", type=Path)
     parser.add_argument("--ecnvm-enabled", action="store_true")
+    parser.add_argument("--vector-address", type=lambda address: int(address, 0))
     args = parser.parse_args()
     ImageTests.elf = args.elf
     ImageTests.binary = args.binary
     ImageTests.resolved_layout = args.resolved_layout
     ImageTests.ecnvm_binary = args.ecnvm_bin
     ImageTests.ecnvm_enabled = args.ecnvm_enabled
+    if args.vector_address is None:
+        layout = json.loads(args.resolved_layout.read_text())["layout"]
+        vector_partition = layout["flash_image"]["vector_partition"]
+        ImageTests.vector_address = int(layout["partitions"][vector_partition]["logical_base"])
+    else:
+        ImageTests.vector_address = args.vector_address
     unittest.main(argv=[sys.argv[0]])

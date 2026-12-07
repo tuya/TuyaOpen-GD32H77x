@@ -42,6 +42,11 @@ _SEGMENT_FIELDS = {"logical_offset_bytes", "device", "device_offset_bytes", "siz
 _LINKER_FIELDS = {"name", "partition", "geometry", "attributes"}
 _OTA_FIELDS = {"status", "primary", "staging", "scratch", "metadata", "kv",
                "backup", "install_strategy", "rollback"}
+_LAYOUT_OVERRIDE_FIELDS = {
+    "schema_version", "vector_partition", "single_image", "cnvm_repair",
+    "cnvm_repair_source",
+}
+_REPAIR_SOURCE_FIELDS = {"base", "size"}
 _GEOMETRY_FIELDS = {"kind", "part_number", "region", "capacity_bytes", "erase_bytes",
                     "program_bytes", "page_bytes", "cpu_base", "executable",
                     "allowed_backend_status", "default_backend_status",
@@ -120,6 +125,35 @@ def _reject_unknown(obj: dict, allowed: set, context: str) -> None:
     unknown = sorted(set(obj) - allowed)
     if unknown:
         raise LayoutError("unknown {} field(s): {}".format(context, ", ".join(unknown)))
+
+
+def _load_layout_override(path: Path) -> Tuple[Optional[dict], Optional[bytes]]:
+    if not path.exists() and not path.is_symlink():
+        return None, None
+    if not path.is_file():
+        raise LayoutError("layout override exists but is not a regular file: {}".format(path))
+    data, raw = _load_json(path)
+    _reject_unknown(data, _LAYOUT_OVERRIDE_FIELDS, "layout override")
+    if data.get("schema_version") != 1:
+        raise LayoutError("layout override schema_version must be 1")
+    vector_partition = data.get("vector_partition")
+    if vector_partition not in ("boot", "primary"):
+        raise LayoutError("layout override vector_partition must be boot or primary")
+    if not isinstance(data.get("single_image", False), bool):
+        raise LayoutError("layout override single_image must be boolean")
+    if data.get("cnvm_repair", "enabled") not in ("enabled", "disabled"):
+        raise LayoutError("layout override cnvm_repair must be enabled or disabled")
+    repair_source = data.get("cnvm_repair_source")
+    if repair_source is not None:
+        if not isinstance(repair_source, dict):
+            raise LayoutError("layout override cnvm_repair_source must be an object")
+        _reject_unknown(repair_source, _REPAIR_SOURCE_FIELDS, "cnvm_repair_source")
+        base = _integer(repair_source.get("base"), "cnvm_repair_source.base")
+        size = _integer(repair_source.get("size"), "cnvm_repair_source.size")
+        if size <= 0 or base % 0x1000 or size % 0x1000:
+            raise LayoutError(
+                "cnvm_repair_source base/size must be positive 4 KiB-aligned values")
+    return data, raw
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -432,7 +466,11 @@ def resolve_chip_identity(chip_name: str, platform_root: Path) -> dict:
     }
 
 
-def _normalize_layout(layout: dict, geometries: dict, expected: dict) -> dict:
+def _normalize_layout(layout: dict, geometries: dict, expected: dict,
+                      vector_partition: str = "primary",
+                      single_image: bool = False,
+                      cnvm_repair: str = "enabled",
+                      cnvm_repair_source: Optional[dict] = None) -> dict:
     _reject_unknown(layout, _LAYOUT_FIELDS, "layout")
     if layout.get("schema_version") != 1:
         raise LayoutError("unsupported layout schema_version")
@@ -646,6 +684,34 @@ def _normalize_layout(layout: dict, geometries: dict, expected: dict) -> dict:
             if left[1] > right[0]:
                 raise LayoutError("partitions {} and {} overlap on device {}".format(left[2], right[2], device_id))
 
+    repair_source = None
+    repair_required = False
+    if cnvm_repair_source is not None:
+        source_base = _integer(cnvm_repair_source.get("base"), "cnvm_repair_source.base")
+        source_size = _integer(cnvm_repair_source.get("size"), "cnvm_repair_source.size")
+        source_end = source_base + source_size
+        ecnvm_devices = [device for device in devices if device["region"] == "ECNVM"]
+        if not ecnvm_devices:
+            raise LayoutError("cnvm_repair_source is configured but layout has no ECNVM device")
+        if not any(device["cpu_base"] <= source_base
+                   and source_end <= device["cpu_base"] + device["capacity_bytes"]
+                   for device in ecnvm_devices):
+            raise LayoutError("cnvm_repair_source is outside every ECNVM device")
+        ecnvm_ids = {device["id"] for device in ecnvm_devices}
+        overlaps = _repair_source_overlaps(
+            partitions, ecnvm_ids, source_base, source_size)
+        repair_required = bool(overlaps)
+        if repair_required and cnvm_repair == "enabled":
+            raise LayoutError(
+                "cnvm_repair_source overlaps ECNVM partition(s) {}; "
+                "cnvm_repair must be disabled".format(", ".join(overlaps)))
+        repair_source = {
+            "base": source_base,
+            "size": source_size,
+            "overlaps": overlaps,
+            "required_disabled": repair_required,
+        }
+
     role_map = {}
     for part in partitions:
         if part["role"] == "data":
@@ -756,6 +822,68 @@ def _normalize_layout(layout: dict, geometries: dict, expected: dict) -> dict:
             raise LayoutError("partition id {} generates reserved C macro(s): {}".format(
                 partition["id"], ", ".join(sorted(collisions))))
         generated_macros.update(candidate_macros)
+    if single_image:
+        if vector_partition != "boot":
+            raise LayoutError("single-image layout requires vector_partition=boot")
+        boot = role_map.get("boot")
+        kv = role_map.get("kv")
+        if boot is None or kv is None:
+            raise LayoutError("single-image layout requires boot and kv partitions")
+        disallowed = {"primary", "ota_staging", "ota_metadata", "ota_scratch", "ota_backup"}
+        if disallowed & set(role_map):
+            raise LayoutError("single-image layout must not declare OTA partitions")
+        if len(boot["segments"]) != 1:
+            raise LayoutError("single-image boot must be one mapped CNVM segment")
+        boot_seg = boot["segments"][0]
+        flash_device = devices[boot_seg["device_index"]]
+        if (flash_device["geometry_id"] != expected["target_chip"] + "_CNVM"
+                or not flash_device["executable"] or flash_device["access"] != "mapped"):
+            raise LayoutError("single-image boot must be mapped executable CNVM")
+        if (boot_seg["device_offset_bytes"] != 0 or
+                boot["logical_base"] != 0x08000000 or
+                boot["size_bytes"] != flash_device["capacity_bytes"]):
+            raise LayoutError("single-image boot must cover the full CNVM at 0x08000000")
+        axisram_geometry = expected["target_chip"] + "_AXISRAM"
+        if axisram_geometry not in geometries:
+            raise LayoutError("single-image layout has no AXISRAM geometry")
+        axisram = geometries[axisram_geometry]
+        linker_memory = [
+            {"name": "APP_FLASH", "origin": boot["logical_base"],
+             "length": boot["size_bytes"], "attributes": "rx"},
+            {"name": "AXISRAM", "origin": _integer(axisram.get("cpu_base"), "AXISRAM.cpu_base"),
+             "length": _integer(axisram.get("capacity_bytes"), "AXISRAM.capacity_bytes"),
+             "attributes": "xrw"},
+        ]
+        return {
+            "schema_version": 1,
+            "layout_id": layout_id,
+            "platform": _PLATFORM_NAME,
+            "platform_chip": expected["platform_chip"],
+            "target_chip": expected["target_chip"],
+            "devices": devices,
+            "partitions": {part["id"]: part for part in partitions},
+            "tuya_subareas": normalized_subareas,
+            "linker_memory": linker_memory,
+            "flash_image": {
+                "start_address": boot["logical_base"],
+                "end_address": boot["logical_base"] + boot["size_bytes"],
+                "capacity_bytes": boot["size_bytes"],
+                "boot_partition": "boot",
+                "primary_partition": "boot",
+                "vector_partition": "boot",
+                "single_image": True,
+            },
+            "ota_policy": {
+                "status": "not_supported",
+                "kv": kv["id"],
+                "install_strategy": "none",
+                "rollback": "not_guaranteed",
+            },
+            "cnvm_repair": cnvm_repair,
+            "cnvm_repair_source": None,
+            "board_binding": layout.get("board_binding", {}),
+        }
+
     for required_role in ("boot", "primary", "ota_staging", "ota_metadata", "kv"):
         if required_role not in role_map:
             raise LayoutError("layout missing required partition role {}".format(required_role))
@@ -954,9 +1082,15 @@ def _normalize_layout(layout: dict, geometries: dict, expected: dict) -> dict:
     partitions.sort(key=lambda item: (item["logical_base"], item["id"]))
     flash_start = flash_device["cpu_base"] + boot_seg["device_offset_bytes"]
     flash_end = flash_device["cpu_base"] + primary_seg["device_offset_bytes"] + primary["size_bytes"]
-    vector_partition = (
-        "boot" if expected["target_chip"].startswith("GD32H77E") and
-        "ecnvm_staging" not in partition_defs else "primary")
+    if vector_partition not in ("boot", "primary"):
+        raise LayoutError("vector_partition must be boot or primary")
+    if vector_partition == "boot":
+        boot = role_map.get("boot")
+        primary = role_map.get("primary")
+        if boot is None or primary is None:
+            raise LayoutError("direct-vector boot requires boot and primary partitions")
+        if boot["logical_base"] + boot["size_bytes"] != primary["logical_base"]:
+            raise LayoutError("direct-vector boot requires contiguous boot and primary partitions")
     return {
         "schema_version": 1,
         "layout_id": layout_id,
@@ -976,8 +1110,23 @@ def _normalize_layout(layout: dict, geometries: dict, expected: dict) -> dict:
             "vector_partition": vector_partition,
         },
         "ota_policy": ota_policy,
+        "cnvm_repair": cnvm_repair,
+        "cnvm_repair_source": repair_source,
         "board_binding": board_binding,
     }
+
+
+def _repair_source_overlaps(partitions: List[dict], ecnvm_ids: set,
+                            source_base: int, source_size: int) -> List[str]:
+    source_end = source_base + source_size
+    overlaps = []
+    for part in partitions:
+        part_end = part["logical_base"] + part["size_bytes"]
+        if part_end <= source_base or source_end <= part["logical_base"]:
+            continue
+        if any(segment["device"] in ecnvm_ids for segment in part["segments"]):
+            overlaps.append(part["id"])
+    return overlaps
 
 
 def resolve_build_layout(build_params: dict, *, platform_root: Path,
@@ -1025,6 +1174,23 @@ def resolve_build_layout(build_params: dict, *, platform_root: Path,
         device_path = default_device_path
         source_kind = "platform_default"
         device_source_kind = "platform_default"
+    board_layout_path = board_platform_config_root / "layout.json"
+    chip_layout_path = default_root / "layout.json"
+    if board_layout_path.exists() or board_layout_path.is_symlink():
+        layout_override_path = board_layout_path
+        layout_override_source_kind = "board_override"
+    else:
+        layout_override_path = chip_layout_path
+        layout_override_source_kind = "platform_default"
+    layout_override, layout_override_raw = _load_layout_override(layout_override_path)
+    vector_partition = (layout_override["vector_partition"]
+                        if layout_override is not None else "primary")
+    single_image = (bool(layout_override.get("single_image", False))
+                    if layout_override is not None else False)
+    cnvm_repair = (layout_override.get("cnvm_repair", "enabled")
+                   if layout_override is not None else "enabled")
+    cnvm_repair_source = (layout_override.get("cnvm_repair_source")
+                          if layout_override is not None else None)
     geometry_data, _ = _load_json(chips_root / "geometries.json")
     if set(geometry_data) != {"schema_version", "geometries"} or geometry_data.get("schema_version") != 1:
         raise LayoutError("invalid geometries.json schema")
@@ -1038,10 +1204,18 @@ def resolve_build_layout(build_params: dict, *, platform_root: Path,
     layout, source_inputs = _load_csv_layout(partition_path, device_path, expected=expected,
                                              geometries=geometries, source_kind=source_kind,
                                              device_source_kind=device_source_kind)
-    normalized = _normalize_layout(layout, geometries, expected)
+    if layout_override is not None:
+        source_inputs.append({
+            "kind": "layout",
+            "sourceKind": layout_override_source_kind,
+            "sourcePath": layout_override_path.as_posix(),
+            "digest": _sha256(layout_override_raw),
+        })
+    normalized = _normalize_layout(layout, geometries, expected, vector_partition, single_image,
+                                   cnvm_repair, cnvm_repair_source)
     repo_root = platform_root.parent.parent
-    for item, path in zip(source_inputs, (partition_path, device_path)):
-        resolved = path.resolve()
+    for item in source_inputs:
+        resolved = Path(item["sourcePath"]).resolve()
         try:
             item["sourcePath"] = resolved.relative_to(repo_root).as_posix()
         except ValueError:
@@ -1113,6 +1287,8 @@ def _generate_linker(layout: dict, slot: str = "a") -> str:
 def _generate_header(layout: dict) -> str:
     devices = layout["devices"]
     partitions = list(layout["partitions"].values())
+    primary_partition = layout["flash_image"].get("primary_partition", "primary")
+    primary = layout["partitions"][primary_partition]
     device_ids = {item["id"]: index for index, item in enumerate(devices)}
     partition_ids = {item["id"]: index for index, item in enumerate(partitions)}
     all_segments = [segment for part in partitions for segment in part["segments"]]
@@ -1128,15 +1304,23 @@ def _generate_header(layout: dict) -> str:
         "#define GD32H77X_LAYOUT_PARTITION_COUNT {}U".format(len(partitions)),
         "#define GD32H77X_LAYOUT_SEGMENT_COUNT {}U".format(len(all_segments)),
         "#define GD32H77X_LAYOUT_BOOT_BASE {}".format(_u32(layout["partitions"]["boot"]["logical_base"])),
-        "#define GD32H77X_LAYOUT_PRIMARY_BASE {}".format(_u32(layout["partitions"]["primary"]["logical_base"])),
-        "#define GD32H77X_LAYOUT_PRIMARY_SIZE {}".format(_u32(layout["partitions"]["primary"]["size_bytes"])),
-        "#define GD32H77X_LAYOUT_PRIMARY_END {}".format(_u32(layout["partitions"]["primary"]["logical_base"] + layout["partitions"]["primary"]["size_bytes"])),
+        "#define GD32H77X_LAYOUT_PRIMARY_BASE {}".format(_u32(primary["logical_base"])),
+        "#define GD32H77X_LAYOUT_PRIMARY_SIZE {}".format(_u32(primary["size_bytes"])),
+        "#define GD32H77X_LAYOUT_PRIMARY_END {}".format(_u32(primary["logical_base"] + primary["size_bytes"])),
         "#define GD32H77X_LAYOUT_VECTOR_BASE {}".format(
             "GD32H77X_LAYOUT_BOOT_BASE"
             if layout["flash_image"].get("vector_partition") == "boot"
             else "GD32H77X_LAYOUT_PRIMARY_BASE"),
         "#define GD32H77X_LAYOUT_FULL_IMAGE_BASE {}".format(_u32(layout["flash_image"]["start_address"])),
         "#define GD32H77X_LAYOUT_FULL_IMAGE_LIMIT {}".format(_u32(layout["flash_image"]["end_address"])),
+        "#define GD32H77X_LAYOUT_CNVM_REPAIR_DISABLED {}U".format(
+            1 if layout.get("cnvm_repair") == "disabled" else 0),
+        "#define GD32H77X_LAYOUT_CNVM_REPAIR_REQUIRED_DISABLED {}U".format(
+            1 if (layout.get("cnvm_repair_source") or {}).get("required_disabled") else 0),
+        "#define GD32H77X_LAYOUT_CNVM_REPAIR_SOURCE_BASE {}".format(_u32(
+            (layout.get("cnvm_repair_source") or {}).get("base"))),
+        "#define GD32H77X_LAYOUT_CNVM_REPAIR_SOURCE_SIZE {}".format(_u32(
+            (layout.get("cnvm_repair_source") or {}).get("size"))),
         "#define GD32H77X_LAYOUT_TUYA_LOGICAL_BASE {}".format(_u32(layout["partitions"][layout["ota_policy"]["kv"]]["logical_base"])),
         "#define GD32H77X_LAYOUT_TUYA_SIZE_BYTES {}".format(_u32(layout["partitions"][layout["ota_policy"]["kv"]]["size_bytes"])),
         "#define GD32H77X_LAYOUT_TUYA_END {}".format(_u32(
@@ -1150,6 +1334,15 @@ def _generate_header(layout: dict) -> str:
         "#define GD32H77X_LAYOUT_AXISRAM_BASE {}".format(_u32(axisram["origin"])),
         "#define GD32H77X_LAYOUT_AXISRAM_SIZE {}".format(_u32(axisram["length"])),
     ])
+    if layout["flash_image"].get("single_image"):
+        lines.extend([
+            "#define GD32H77X_PRIMARY_BASE GD32H77X_LAYOUT_PRIMARY_BASE",
+            "#define GD32H77X_PRIMARY_SIZE GD32H77X_LAYOUT_PRIMARY_SIZE",
+            "#define GD32H77X_STAGING_BASE 0U",
+            "#define GD32H77X_STAGING_SIZE 0U",
+            "#define GD32H77X_METADATA_BASE 0U",
+            "#define GD32H77X_METADATA_SIZE 0U",
+        ])
     for subarea in layout.get("tuya_subareas", []):
         symbol = _c_identifier(subarea["id"])
         lines.extend([

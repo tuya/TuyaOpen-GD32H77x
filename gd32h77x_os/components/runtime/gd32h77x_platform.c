@@ -18,7 +18,26 @@ static SemaphoreHandle_t log_mutex;
 static uint32_t          reset_flags;
 extern uint32_t          __vector_base;
 
+extern uint32_t _ram_start, _ram_end;
+
 static void raw_write(const char *data, size_t size);
+
+#if ENABLE_GD32H77X_CPU_STATS
+uint64_t gd32h77x_runtime_cycles(void)
+{
+    static uint32_t previous;
+    static uint64_t total;
+
+    uint32_t irq_mask = __get_PRIMASK();
+    __disable_irq();
+    uint32_t current = DWT->CYCCNT;
+    total += (uint32_t)(current - previous);
+    previous = current;
+    uint64_t result = total;
+    __set_PRIMASK(irq_mask);
+    return result;
+}
+#endif
 
 #if defined(ENABLE_GD32H77X_PSRAM) && (ENABLE_GD32H77X_PSRAM == 1) && \
     defined(GD32H77X_PSRAM_ACCESS_MAPPED) && \
@@ -231,80 +250,66 @@ void vApplicationStackOverflowHook(TaskHandle_t task, char *name)
     gd32h77x_platform_panic(name);
 }
 
-typedef struct {
-    uint32_t r0;
-    uint32_t r1;
-    uint32_t r2;
-    uint32_t r3;
-    uint32_t r12;
-    uint32_t lr;
-    uint32_t pc;
-    uint32_t xpsr;
-} fault_frame_t;
-
-static void fault_report(const char *kind, uint32_t *stack_frame)
+/* Fault output bypasses all task/log mutexes and libc formatting. Configurable
+ * faults otherwise fall into the vendor's silent default handler.
+ */
+static void fault_register(const char *name, uint32_t value)
 {
-    fault_frame_t *frame = (fault_frame_t *)stack_frame;
-    char line[224];
-    int length = snprintf(
-        line, sizeof(line),
-        "\r\nFAULT %s pc=%08lX lr=%08lX xpsr=%08lX "
-        "cfsr=%08lX hfsr=%08lX mmar=%08lX bfar=%08lX "
-        "r0=%08lX r1=%08lX r2=%08lX r3=%08lX\r\n",
-        kind, (unsigned long)frame->pc, (unsigned long)frame->lr,
-        (unsigned long)frame->xpsr, (unsigned long)SCB->CFSR,
-        (unsigned long)SCB->HFSR, (unsigned long)SCB->MMFAR,
-        (unsigned long)SCB->BFAR, (unsigned long)frame->r0,
-        (unsigned long)frame->r1, (unsigned long)frame->r2,
-        (unsigned long)frame->r3);
-    if (length > 0) {
-        size_t size = (size_t)length < sizeof(line) ? (size_t)length
-                                                    : sizeof(line) - 1U;
-        raw_write(line, size);
+    static const char hex[] = "0123456789ABCDEF";
+    char digits[10];
+    while (*name) raw_write(name++, 1U);
+    digits[0] = '=';
+    for (unsigned i = 0U; i < 8U; ++i) digits[i + 1U] = hex[(value >> (28U - 4U * i)) & 15U];
+    digits[9] = ' ';
+    raw_write(digits, sizeof(digits));
+}
+
+static __attribute__((noreturn)) void fault_panic(const char *name, const uint32_t *frame)
+{
+    __disable_irq();
+    raw_write("\r\n[CPU-FAULT] ", sizeof("\r\n[CPU-FAULT] ") - 1U);
+    while (*name) raw_write(name++, 1U);
+    raw_write(" ", 1U);
+    fault_register("CFSR", SCB->CFSR);
+    fault_register("HFSR", SCB->HFSR);
+    fault_register("MMFAR", SCB->MMFAR);
+    fault_register("BFAR", SCB->BFAR);
+    fault_register("ABFSR", SCB->ABFSR);
+    fault_register("MSP", __get_MSP());
+    fault_register("PSP", __get_PSP());
+    const uint32_t stacking_faults = SCB_CFSR_MSTKERR_Msk | SCB_CFSR_STKERR_Msk;
+    const uintptr_t address = (uintptr_t)frame;
+    if ((SCB->CFSR & stacking_faults) == 0U && (address & 3U) == 0U &&
+        ((address >= 0x20000000U && address <= 0x20040000U - 32U) ||
+         (address >= (uintptr_t)&_ram_start && address <= (uintptr_t)&_ram_end - 32U))) {
+        fault_register("R0", frame[0]);
+        fault_register("R1", frame[1]);
+        fault_register("R2", frame[2]);
+        fault_register("R3", frame[3]);
+        fault_register("LR", frame[5]);
+        fault_register("PC", frame[6]);
+        fault_register("XPSR", frame[7]);
     }
-    for (;;) {
-        __WFI();
+    raw_write("\r\n", 2U);
+    for (;;) __WFI();
+}
+
+/* EXC_RETURN bit 2 selects the stack containing the exception frame. */
+#define FAULT_HANDLER(handler, report, name)                              \
+    static __attribute__((used, noreturn)) void report(uint32_t *frame)   \
+    {                                                                    \
+        fault_panic(name, frame);                                        \
+    }                                                                    \
+    __attribute__((naked, noreturn)) void handler(void)                   \
+    {                                                                    \
+        __asm volatile("tst lr, #4\n"                                     \
+                       "ite eq\n"                                         \
+                       "mrseq r0, msp\n"                                  \
+                       "mrsne r0, psp\n"                                  \
+                       "b " #report "\n");                               \
     }
-}
 
-__attribute__((naked, noreturn)) void HardFault_Handler(void)
-{
-    __asm volatile("tst lr, #4\n"
-                   "ite eq\n"
-                   "mrseq r0, msp\n"
-                   "mrsne r0, psp\n"
-                   "b hardfault_report\n");
-}
-
-__attribute__((naked, noreturn)) void MemManage_Handler(void)
-{
-    __asm volatile("tst lr, #4\n"
-                   "ite eq\n"
-                   "mrseq r0, msp\n"
-                   "mrsne r0, psp\n"
-                   "b memmanage_report\n");
-}
-
-__attribute__((naked, noreturn)) void BusFault_Handler(void)
-{
-    __asm volatile("tst lr, #4\n"
-                   "ite eq\n"
-                   "mrseq r0, msp\n"
-                   "mrsne r0, psp\n"
-                   "b busfault_report\n");
-}
-
-void hardfault_report(uint32_t *stack_frame)
-{
-    fault_report("HardFault", stack_frame);
-}
-
-void memmanage_report(uint32_t *stack_frame)
-{
-    fault_report("MemManage", stack_frame);
-}
-
-void busfault_report(uint32_t *stack_frame)
-{
-    fault_report("BusFault", stack_frame);
-}
+FAULT_HANDLER(HardFault_Handler, hardfault_report, "HardFault")
+FAULT_HANDLER(MemManage_Handler, memmanage_report, "MemManage")
+FAULT_HANDLER(BusFault_Handler, busfault_report, "BusFault")
+FAULT_HANDLER(UsageFault_Handler, usagefault_report, "UsageFault")

@@ -23,25 +23,32 @@ def render(layout: dict, output: Path,
     else:
         cnvm_text = "*(.text*) *(.rodata*)"
         ecnvm_sections = ""
-    direct_vector = layout["layout"]["flash_image"].get("vector_partition") == "boot"
+    flash_image = layout.get("layout", {}).get("flash_image", {})
+    direct_vector = flash_image.get("vector_partition") == "boot"
+    single_image = bool(flash_image.get("single_image", False))
     if direct_vector:
-        vector_base = "ORIGIN(BOOT)"
+        app_flash_memory = "" if single_image else (
+            "MEMORY { APP_FLASH (rx) : ORIGIN = ORIGIN(BOOT), "
+            "LENGTH = LENGTH(BOOT) + LENGTH(CNVM) }")
+        app_flash_region = "APP_FLASH"
         boot_table = "/DISCARD/ : { *(.boot_table) }"
-        vector_output = "> BOOT"
         boot_table_assert = ""
+        bootloader = "/DISCARD/ : { *(.bootloader.text) *(.bootloader.rodata) }"
     else:
-        vector_base = "ORIGIN(CNVM)"
+        app_flash_memory = ""
+        app_flash_region = "CNVM"
         boot_table = ".boot_table : { KEEP(*(.boot_table)) } > BOOT"
-        vector_output = "> CNVM"
+        bootloader = ".bootloader : { KEEP(*(.bootloader.text)) KEEP(*(.bootloader.rodata)) } > BOOT"
         boot_table_assert = (
             'ASSERT(SIZEOF(.boot_table) == 8, '
             '"boot table must contain SP and reset entry")')
     text = text.replace("@GD32H77X_LINKER_MEMORY_INCLUDE@", "gd32h77x_memory.ldinc")
+    text = text.replace("@APP_FLASH_MEMORY@", app_flash_memory)
+    text = text.replace("@APP_FLASH_REGION@", app_flash_region)
+    text = text.replace("@BOOTLOADER_SECTION@", bootloader)
+    text = text.replace("@BOOT_TABLE_SECTION@", boot_table)
+    text = text.replace("@BOOT_TABLE_ASSERT@", boot_table_assert)
     text = text.replace("@CNVM_TEXT_INPUTS@", cnvm_text)
     text = text.replace("@ECNVM_OUTPUT_SECTIONS@", ecnvm_sections)
-    text = text.replace("@GD32H77X_LINKER_VECTOR_BASE@", vector_base)
-    text = text.replace("@GD32H77X_LINKER_BOOT_TABLE@", boot_table)
-    text = text.replace("@GD32H77X_LINKER_VECTOR_OUTPUT@", vector_output)
-    text = text.replace("@GD32H77X_LINKER_BOOT_TABLE_ASSERT@", boot_table_assert)
     output.write_text(text, encoding="utf-8")
     return output

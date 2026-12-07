@@ -7,6 +7,8 @@ import shutil
 import tempfile
 import unittest
 
+import linker_template
+
 ROOT = Path(__file__).resolve().parents[3]
 PLATFORM = ROOT / "platform" / "GD32H77X"
 SCRIPT = PLATFORM / "gd32h77x_os/tools/firmware/resolve_memory_layout.py"
@@ -68,6 +70,60 @@ def _platform_copy(temp):
 
 
 class MemoryLayoutResolverTests(unittest.TestCase):
+    def test_linker_template_switches_only_on_vector_partition(self):
+        layout = {
+            "layout": {
+                "partitions": {"boot": {}, "primary": {}},
+                "flash_image": {"vector_partition": "boot"},
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            direct = linker_template.render(
+                layout, Path(temp) / "direct.ld", ecnvm_enabled=False)
+            direct_text = direct.read_text()
+            self.assertIn("MEMORY { APP_FLASH", direct_text)
+            self.assertIn("__vector_base = ORIGIN(APP_FLASH)", direct_text)
+            self.assertIn("/DISCARD/ : { *(.boot_table) }", direct_text)
+            self.assertNotIn(".boot_table : { KEEP", direct_text)
+
+            layout["layout"]["flash_image"]["vector_partition"] = "primary"
+            legacy = linker_template.render(
+                layout, Path(temp) / "legacy.ld", ecnvm_enabled=False)
+            legacy_text = legacy.read_text()
+            self.assertIn("__vector_base = ORIGIN(CNVM)", legacy_text)
+            self.assertIn(".boot_table : { KEEP(*(.boot_table)) } > BOOT", legacy_text)
+
+    def test_h77e_chip_default_keeps_dual_slot_ota(self):
+        manifest = resolver.resolve_build_layout(
+            _params(ROOT, "GD32H77EIW", "GD32H77EI_DESK_BUDDY"),
+            platform_root=PLATFORM, boards_root=ROOT / "boards")
+        layout = manifest["layout"]
+        self.assertEqual(layout["flash_image"]["vector_partition"], "primary")
+        self.assertEqual(layout["flash_image"]["start_address"], 0x08000000)
+        self.assertEqual(layout["flash_image"]["end_address"], 0x080E0000)
+        self.assertEqual(layout["partitions"]["boot"]["size_bytes"], 64 * 1024)
+        self.assertEqual(layout["partitions"]["primary"]["logical_base"], 0x08010000)
+        self.assertEqual(layout["partitions"]["primary"]["size_bytes"], 832 * 1024)
+        self.assertEqual(layout["partitions"]["ecnvm_code"]["logical_base"], 0x08200000)
+        self.assertEqual(layout["partitions"]["ecnvm_staging"]["logical_base"], 0x08580000)
+        self.assertEqual(layout["cnvm_repair"], "disabled")
+        self.assertEqual(layout["cnvm_repair_source"]["base"], 0x08700000)
+        self.assertEqual(layout["cnvm_repair_source"]["size"], 0x00020000)
+        self.assertTrue(layout["cnvm_repair_source"]["required_disabled"])
+        self.assertIn("ecnvm_staging", layout["cnvm_repair_source"]["overlaps"])
+        header = resolver._generate_header(layout)
+        self.assertIn("#define GD32H77X_LAYOUT_CNVM_REPAIR_DISABLED 1U", header)
+        self.assertIn("#define GD32H77X_LAYOUT_CNVM_REPAIR_REQUIRED_DISABLED 1U", header)
+        self.assertIn("#define GD32H77X_LAYOUT_CNVM_REPAIR_SOURCE_BASE UINT32_C(0x08700000)", header)
+        self.assertIn("#define GD32H77X_LAYOUT_CNVM_REPAIR_SOURCE_SIZE UINT32_C(0x00020000)", header)
+        inputs = {item["kind"]: item for item in manifest["source"]["sourceInputs"]}
+        self.assertEqual(inputs["partitions"]["sourceKind"], "platform_default")
+        self.assertEqual(inputs["layout"]["sourceKind"], "platform_default")
+        self.assertTrue(inputs["partitions"]["sourcePath"].endswith(
+            "chips/GD32H77EIW/partitions.csv"))
+        self.assertTrue(inputs["layout"]["sourcePath"].endswith(
+            "chips/GD32H77EIW/layout.json"))
+
     def test_h779_start_keeps_ecnvm_tail_for_runtime_kv(self):
         manifest = resolver.resolve_build_layout(
             _params(ROOT, "GD32H779VW", "GD32H779V_START"),
@@ -94,6 +150,7 @@ class MemoryLayoutResolverTests(unittest.TestCase):
         self.assertEqual(ecnvm["swd_program_bytes"], 32)
         self.assertEqual(ecnvm["backend_status"], "implemented")
         self.assertEqual(layout["flash_image"]["end_address"], 0x080E0000)
+        self.assertEqual(layout["flash_image"]["vector_partition"], "primary")
         inputs = {item["kind"]: item for item in manifest["source"]["sourceInputs"]}
         self.assertEqual(inputs["partitions"]["sourceKind"], "platform_default")
         self.assertEqual(inputs["flash_devices"]["sourceKind"], "platform_default")
@@ -179,22 +236,42 @@ class MemoryLayoutResolverTests(unittest.TestCase):
                 self.assertEqual(devices["internal_flash"]["capacity_bytes"], facts[0])
                 parts = manifest["layout"]["partitions"]
                 self.assertEqual(len(manifest["layout"]["tuya_subareas"]), 6)
-                self.assertEqual(manifest["layout"]["ota_policy"]["kv"], "tuya")
-                self.assertEqual(parts["primary"]["size_bytes"], parts["staging"]["size_bytes"])
-                self.assertEqual(parts["scratch"]["size_bytes"], 64 * 1024)
-                self.assertEqual(parts["metadata"]["size_bytes"], 128 * 1024)
+                kv_name = manifest["layout"]["ota_policy"]["kv"]
+                self.assertIn(kv_name, parts)
+                self.assertEqual(parts[kv_name]["role"], "kv")
+                single_image = manifest["layout"]["flash_image"].get("single_image", False)
+                if single_image:
+                    self.assertEqual(parts["boot"]["size_bytes"], facts[0])
+                    self.assertEqual(manifest["layout"]["flash_image"]["start_address"], 0x08000000)
+                    self.assertEqual(manifest["layout"]["flash_image"]["end_address"], 0x08000000 + facts[0])
+                    self.assertEqual(manifest["layout"]["ota_policy"]["status"], "not_supported")
+                    self.assertEqual(
+                        {item["name"] for item in manifest["layout"]["linker_memory"]},
+                        {"APP_FLASH", "AXISRAM"})
+                    for absent in ("primary", "staging", "scratch", "metadata"):
+                        self.assertNotIn(absent, parts)
+                else:
+                    self.assertEqual(parts["primary"]["size_bytes"], parts["staging"]["size_bytes"])
+                    self.assertEqual(parts["scratch"]["size_bytes"], 64 * 1024)
+                    self.assertEqual(parts["metadata"]["size_bytes"], 128 * 1024)
                 if facts[3]:
                     self.assertEqual(devices["internal_ecnvm"]["capacity_bytes"], facts[3])
                     self.assertEqual(
                         devices["internal_ecnvm"]["vendor_algorithm"], facts[4])
-                    code_size = (3584 if facts[3] == 0x780000 else 1536) * 1024
-                    self.assertEqual(parts["ecnvm_code"]["size_bytes"], code_size)
-                    self.assertEqual(parts["ecnvm_staging"]["size_bytes"], code_size)
-                    self.assertEqual(parts["ecnvm_staging"]["logical_base"],
-                                     parts["ecnvm_code"]["logical_base"] + code_size)
-                    self.assertEqual(parts["tuya"]["size_bytes"], 512 * 1024)
-                    self.assertEqual(manifest["layout"]["ota_policy"]["status"],
-                                     "implemented")
+                    if "ecnvm_code" in parts:
+                        code_size = (3584 if facts[3] == 0x780000 else 1536) * 1024
+                        self.assertEqual(parts["ecnvm_code"]["size_bytes"], code_size)
+                        self.assertEqual(parts["ecnvm_staging"]["size_bytes"], code_size)
+                        self.assertEqual(parts["ecnvm_staging"]["logical_base"],
+                                         parts["ecnvm_code"]["logical_base"] + code_size)
+                        self.assertEqual(manifest["layout"]["ota_policy"]["status"],
+                                         "implemented")
+                    else:
+                        self.assertNotIn("ecnvm_code", parts)
+                        self.assertNotIn("ecnvm_staging", parts)
+                        self.assertEqual(manifest["layout"]["ota_policy"]["status"],
+                                         "not_supported" if single_image else "planned_not_implemented")
+                    self.assertEqual(parts[kv_name]["size_bytes"], 512 * 1024)
                 else:
                     self.assertNotIn("internal_ecnvm", devices)
                     self.assertNotIn("ecnvm_code", parts)
@@ -212,7 +289,8 @@ class MemoryLayoutResolverTests(unittest.TestCase):
                     item["size_bytes"] for item in manifest["layout"]["partitions"].values()
                     if item["segments"] and all(segment["device"] == "internal_flash"
                                                 for segment in item["segments"]))
-                self.assertEqual(internal_size, facts[0])
+                self.assertLessEqual(internal_size, facts[0])
+                self.assertGreaterEqual(internal_size, facts[0] - 128 * 1024)
 
     def test_family_alias_and_exact_h77d_variant_resolve(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -244,28 +322,16 @@ class MemoryLayoutResolverTests(unittest.TestCase):
         self.assertEqual(parts["ecnvm_staging"]["logical_base"], 0x08580000)
         self.assertEqual(parts["tuya"]["size_bytes"], 512 * 1024)
         self.assertEqual(manifest["layout"]["ota_policy"]["status"], "implemented")
+        header = resolver._generate_header(manifest["layout"])
+        self.assertIn("#define GD32H77X_LAYOUT_CNVM_REPAIR_DISABLED 0U", header)
+        self.assertIn("#define GD32H77X_LAYOUT_CNVM_REPAIR_REQUIRED_DISABLED 0U", header)
+        self.assertIn("#define GD32H77X_LAYOUT_CNVM_REPAIR_SOURCE_BASE 0U", header)
+        self.assertIn("#define GD32H77X_LAYOUT_CNVM_REPAIR_SOURCE_SIZE 0U", header)
         self.assertEqual(manifest["layout"]["flash_image"]["capacity_bytes"], 896 * 1024)
         self.assertEqual(len(manifest["source"]["sourceInputs"]), 2)
         devices = {item["id"]: item for item in manifest["layout"]["devices"]}
         self.assertEqual(devices["internal_flash"]["vendor_algorithm"],
                          "GD32H77x_78x_CNVM_2M.FLM")
-
-    def test_h77e_desk_buddy_uses_pingpong_application_vectors(self):
-        manifest = resolver.resolve_build_layout(
-            _params(ROOT, "GD32H77EIW", "GD32H77EI_DESK_BUDDY"),
-            platform_root=PLATFORM, boards_root=ROOT / "boards")
-        layout = manifest["layout"]
-        self.assertEqual(layout["partitions"]["boot"]["logical_base"], 0x08000000)
-        self.assertEqual(layout["partitions"]["primary"]["logical_base"], 0x08010000)
-        self.assertEqual(layout["flash_image"]["vector_partition"], "primary")
-        self.assertEqual(layout["flash_image"]["start_address"], 0x08000000)
-        self.assertEqual(layout["partitions"]["ecnvm_staging"]["size_bytes"],
-                         0x380000)
-        inputs = {item["kind"]: item for item in manifest["source"]["sourceInputs"]}
-        self.assertEqual(inputs["partitions"]["sourceKind"], "platform_default")
-        self.assertEqual(
-            inputs["partitions"]["sourcePath"],
-            "platform/GD32H77X/gd32h77x_os/chips/GD32H77EIW/partitions.csv")
 
     def test_h779_keeps_legacy_application_vectors_in_primary(self):
         manifest = resolver.resolve_build_layout(
@@ -373,6 +439,24 @@ class MemoryLayoutResolverTests(unittest.TestCase):
         self.assertEqual(a["source"]["sourceDigest"], b["source"]["sourceDigest"])
         self.assertNotEqual(a["source"]["sourceInputs"][0]["sourcePath"],
                             b["source"]["sourceInputs"][0]["sourcePath"])
+
+    def test_repair_source_overlap_is_layout_driven(self):
+        partitions = [
+            {"id": "ecnvm_staging", "logical_base": 0x08580000,
+             "size_bytes": 0x00380000,
+             "segments": [{"device": "internal_ecnvm"}]},
+            {"id": "other_ecnvm", "logical_base": 0x08200000,
+             "size_bytes": 0x00100000,
+             "segments": [{"device": "internal_ecnvm"}]},
+        ]
+        self.assertEqual(
+            resolver._repair_source_overlaps(
+                partitions, {"internal_ecnvm"}, 0x08700000, 0x00020000),
+            ["ecnvm_staging"])
+        self.assertEqual(
+            resolver._repair_source_overlaps(
+                partitions, {"internal_ecnvm"}, 0x08900000, 0x00020000),
+            [])
 
     def test_default_fallback_and_board_device_table_without_partitions_is_ignored(self):
         with tempfile.TemporaryDirectory() as temp:

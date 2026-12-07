@@ -298,6 +298,26 @@ def _payload_plan(layout: dict, partition_name: str, raw_size: int):
     return padded_size, erase_bytes, extents, partition.get("role", "data")
 
 
+def _internal_partition_payload(layout: dict, partition_name: str, raw_size: int,
+                                expected_role: str):
+    partitions = layout.get("partitions", {})
+    partition = partitions.get(partition_name) if isinstance(partitions, dict) else None
+    if not isinstance(partition, dict) or partition.get("role") != expected_role:
+        raise PackageError("internal payload names unknown {} partition".format(partition_name))
+    try:
+        partition_size = int(partition["size_bytes"])
+        erase_bytes = int(partition["erase_bytes"])
+        segments = partition["segments"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise PackageError("internal partition {} has invalid geometry".format(partition_name)) from exc
+    if raw_size <= 0 or erase_bytes <= 0 or partition_size <= 0 or not isinstance(segments, list):
+        raise PackageError("internal partition {} has invalid geometry".format(partition_name))
+    padded_size = ((raw_size + erase_bytes - 1) // erase_bytes) * erase_bytes
+    if padded_size != partition_size:
+        raise PackageError("internal partition {} payload must fill the partition".format(partition_name))
+    return padded_size, erase_bytes, segments, expected_role
+
+
 def _write_zip(output_path: Path, members: dict) -> None:
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -319,13 +339,15 @@ def _write_zip(output_path: Path, members: dict) -> None:
 
 
 def create_package(output_path, report_path, elf_path, internal_bin_path,
-                   resolved_layout, external_csv_path=None, ecnvm_bin_path=None) -> dict:
+                   resolved_layout, external_csv_path=None, ecnvm_bin_path=None,
+                   metadata_bin_path=None) -> dict:
     """Create a deterministic complete QIO package; explicit CSV rows add payloads."""
     resolved = _layout_value(resolved_layout)
     report, report_raw = _report_value(Path(report_path))
     elf = Path(elf_path).read_bytes()
     internal_bin = Path(internal_bin_path).read_bytes()
     ecnvm_bin = Path(ecnvm_bin_path).read_bytes() if ecnvm_bin_path else None
+    metadata_bin = Path(metadata_bin_path).read_bytes() if metadata_bin_path else None
     if report.get("elfFile") != Path(elf_path).name or report.get("binFile") != Path(internal_bin_path).name:
         raise PackageError("artifact filenames do not match the build report")
     _verify_artifacts(report, elf, internal_bin, resolved, ecnvm_bin)
@@ -336,6 +358,7 @@ def create_package(output_path, report_path, elf_path, internal_bin_path,
         "artifacts/internal.bin": internal_bin,
     }
     mapped_payloads = []
+    factory_metadata = None
     if ecnvm_bin is not None:
         mapped = report.get("mapped_payloads")
         if not isinstance(mapped, list) or len(mapped) != 1:
@@ -348,6 +371,18 @@ def create_package(output_path, report_path, elf_path, internal_bin_path,
         mapped_payloads.append({"partition": "ecnvm_code", "role": "data", "region": "ECNVM",
             "member": member, "address": entry.get("address"), "size_bytes": len(ecnvm_bin),
             "sha256": _sha256(ecnvm_bin), "segments": entry.get("spans", [])})
+    if metadata_bin is not None:
+        padded_size, erase_bytes, extents, role = _internal_partition_payload(
+            resolved["layout"], "metadata", len(metadata_bin), "ota_metadata")
+        partition = resolved["layout"].get("partitions", {}).get("metadata", {})
+        member = "payloads/ota_metadata.bin"
+        members[member] = metadata_bin
+        factory_metadata = {
+            "partition": "metadata", "role": "ota_metadata", "member": member,
+            "address": partition.get("logical_base"), "size_bytes": padded_size,
+            "sha256": _sha256(metadata_bin), "erase_bytes": erase_bytes,
+            "segments": extents,
+        }
     payloads = []
     physical_spans = set()
     for partition_name, _source, payload in requests:
@@ -391,9 +426,11 @@ def create_package(output_path, report_path, elf_path, internal_bin_path,
                    "normalizedLayoutDigest": resolved.get("normalizedLayoutDigest")},
         "artifacts": {"report": "artifacts/report.json", "elf": "artifacts/firmware.elf",
                       "internal_bin": "artifacts/internal.bin",
-                      **({"ecnvm_code": "payloads/ecnvm_code.bin"} if mapped_payloads else {})},
+                      **({"ecnvm_code": "payloads/ecnvm_code.bin"} if mapped_payloads else {}),
+                      **({"factory_metadata": "payloads/ota_metadata.bin"} if factory_metadata else {})},
         "external_payloads": payloads,
         **({"mapped_payloads": mapped_payloads} if mapped_payloads else {}),
+        **({"factory_metadata": factory_metadata} if factory_metadata else {}),
         "write_policy": {
             "internal": "verified full-image boot+primary only",
             "external": "explicit CSV partitions only; no implicit partition writes",
@@ -447,6 +484,8 @@ def validate_package(package_path, resolved_layout, expected_board=None,
                                     "external_payloads", "write_policy", "files"}
         if schema == 2:
             expected_manifest_fields.add("mapped_payloads")
+        if "factory_metadata" in manifest:
+            expected_manifest_fields.add("factory_metadata")
         if set(manifest) != expected_manifest_fields:
             raise PackageError("package manifest has unknown or missing fields")
         files = manifest.get("files")
@@ -476,6 +515,8 @@ def validate_package(package_path, resolved_layout, expected_board=None,
                           "internal_bin": "artifacts/internal.bin"}
     if manifest.get("schema_version") == 2:
         expected_artifacts["ecnvm_code"] = "payloads/ecnvm_code.bin"
+    if manifest.get("factory_metadata") is not None:
+        expected_artifacts["factory_metadata"] = "payloads/ota_metadata.bin"
     if artifact_names != expected_artifacts:
         raise PackageError("package artifact member mapping is invalid")
     report, _ = _parse_json_bytes(content[artifact_names["report"]], "embedded report")
@@ -573,6 +614,28 @@ def validate_package(package_path, resolved_layout, expected_board=None,
                 or item.get("segments") != report_item.get("spans")):
             raise PackageError("mapped ECNVM payload differs from verified report/layout")
 
+    factory_metadata = manifest.get("factory_metadata")
+    if factory_metadata is not None:
+        if not isinstance(factory_metadata, dict):
+            raise PackageError("package factory_metadata must be an object")
+        partition = resolved.get("layout", {}).get("partitions", {}).get("metadata", {})
+        data = content.get(factory_metadata.get("member"))
+        expected_fields = {"partition", "role", "member", "address", "size_bytes",
+                           "sha256", "erase_bytes", "segments"}
+        padded_size, erase_bytes, extents, role = _internal_partition_payload(
+            resolved["layout"], "metadata", len(data) if data else 0, "ota_metadata")
+        if (set(factory_metadata) != expected_fields
+                or factory_metadata.get("partition") != "metadata"
+                or factory_metadata.get("role") != "ota_metadata"
+                or factory_metadata.get("member") != "payloads/ota_metadata.bin"
+                or factory_metadata.get("address") != partition.get("logical_base")
+                or factory_metadata.get("size_bytes") != padded_size
+                or factory_metadata.get("sha256") != _sha256(data)
+                or factory_metadata.get("erase_bytes") != erase_bytes
+                or factory_metadata.get("segments") != extents
+                or role != "ota_metadata"):
+            raise PackageError("factory metadata payload differs from current layout")
+
     extracted = {}
     if extract_dir is not None:
         extract_root = Path(extract_dir).resolve()
@@ -596,6 +659,11 @@ def validate_package(package_path, resolved_layout, expected_board=None,
         if item["member"] in extracted:
             payload["path"] = extracted[item["member"]]
         mapped_result.append(payload)
+    factory_metadata_result = None
+    if factory_metadata is not None:
+        factory_metadata_result = dict(factory_metadata)
+        if factory_metadata["member"] in extracted:
+            factory_metadata_result["path"] = extracted[factory_metadata["member"]]
     return {
         "valid": True, "board": report["board"], "chip": report["chip"],
         "source_digest": report["sourceDigest"],
@@ -605,6 +673,7 @@ def validate_package(package_path, resolved_layout, expected_board=None,
         "internal_range": report["layout"]["flash_image"],
         "report": report, "external_payloads": payload_result,
         "mapped_payloads": mapped_result,
+        "factory_metadata": factory_metadata_result,
         "artifacts": {
             "report": extracted.get("artifacts/report.json"),
             "elf": extracted.get("artifacts/firmware.elf"),
@@ -634,6 +703,7 @@ def main(argv=None):
     create.add_argument("--internal-bin", required=True, type=Path)
     create.add_argument("--external-csv", type=Path)
     create.add_argument("--ecnvm-bin", type=Path)
+    create.add_argument("--metadata-bin", type=Path)
     create.add_argument("--output", required=True, type=Path)
     validate = sub.add_parser("validate", help="validate package against current layout")
     validate.add_argument("--package", required=True, type=Path)
@@ -647,7 +717,7 @@ def main(argv=None):
         if args.command == "create":
             result = create_package(args.output, args.report, args.elf,
                                     args.internal_bin, args.layout, args.external_csv,
-                                    args.ecnvm_bin)
+                                    args.ecnvm_bin, args.metadata_bin)
         else:
             result = validate_package(args.package, args.layout, args.board, args.chip,
                                       args.extract_dir)

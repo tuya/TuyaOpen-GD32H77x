@@ -7,6 +7,17 @@
 VW553 时直接使用 [START 配套 VW553 固件](../../boards/GD32H77X/GD32H779V_START/firmware/vw553/README.md) 中的稳定
 预编译镜像，不依赖 `platform/GD32` 源码仓库。
 
+## CNVM repair-source policy
+
+CNVM 硬件自修复策略只由布局字段 `cnvm_repair_source` 和实际 ECNVM 分区
+重叠关系决定。解析器生成
+`GD32H77X_LAYOUT_CNVM_REPAIR_REQUIRED_DISABLED`，平台启动代码只消费该
+派生宏，不允许按板名或芯片名判断。
+
+字段格式、平台自动迁移、DFU/SWD repair-source 预擦除、UART 限制和产线
+验收要求见
+[cnvm-repair-layout-policy.md](docs/cnvm-repair-layout-policy.md)。
+
 ## 当前状态
 
 截至 2026 年 11 月 6 日，当前实现覆盖主仓构建集成、原厂启动与驱动依赖、FreeRTOS、日志、TKL 线程/内存/互斥锁/信号量/队列/时间、生成布局表驱动的 Flash 地址路由、硬件熵采集 helper、UART AT 接收解析器和独立事务状态机。布局 manifest 绑定 board/chip、布局摘要、ELF/BIN 名称和 digest；构建会把 ELF、CNVM 内部镜像、报告、ECNVM 及显式外部 payload 打进自包含 QIO 交付固件，flash bridge 烧录前重新解析当前布局并复核镜像。CNVM 有受限 DFU/SWD/UART ROM ISP 写入路径，DFU 与 SWD 均已支持 CNVM+ECNVM 双区域写入；GinoPi 外部 NOR 有基于 SRAM loader 的 SWD 写入路径。2026 年 10 月 20 日已在 GinoPi 实板确认 H77x ROM UART ISP：`/dev/ttyUSB1`、115200 8E1、GETID `44495764FFFFFFFF`，并通过 `tos.py flash` 对 CNVM 完成擦除、写入和逐字节回读。外部 OSPI 的配置字节与 pin record 已按厂商 CLI 默认路径准备，但仍待实板写入回读验收；不能据此认为 UART 外片路径已可用。布局绑定驱动的 GD25Q64E OSPI 运行时协议层现含 JEDEC、读取、页编程和 4 KiB 擦除，以及主机模型测试；这些 NOR 写擦 API 尚未接入 TKL Flash/backend，也尚未在目标板验证，调用不得视为硬件验收。CNVM KV 读写擦代码和主机测试已完成，但目标板 KV 写擦及缓存行为尚未验证；H779VW 内部 A/B 乒乓 OTA 基础路径已实现：`tkl_ota` 写入非运行槽并提交双扇区 metadata，bootloader 校验待启动槽向量；每次 OTA 只传输目标 A 或 B 的单槽固件。`tos.py build` 同时生成 QIO、ELF、MAP、A/B OTA 包和布局报告，并执行静态布局校验。历史设备运行和 DFU 状态见下方既有记录。

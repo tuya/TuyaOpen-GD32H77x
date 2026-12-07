@@ -9,8 +9,27 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#if defined(__has_include)
+#if __has_include("gd32h77x_config.h")
+#include "gd32h77x_config.h"
+#endif
+#endif
+#ifndef ENABLE_GD32H77X_CPU_STATS
+#define ENABLE_GD32H77X_CPU_STATS 0
+#endif
 extern uint32_t SystemCoreClock;
 void            gd32h77x_platform_panic(const char *message);
+
+#if ENABLE_GD32H77X_CPU_STATS
+uint64_t gd32h77x_runtime_cycles(void);
+#define configGENERATE_RUN_TIME_STATS         1
+#define configRUN_TIME_COUNTER_TYPE           uint64_t
+#define INCLUDE_xTaskGetIdleTaskHandle        1
+#define portCONFIGURE_TIMER_FOR_RUN_TIME_STATS() ((void)gd32h77x_runtime_cycles())
+#define portGET_RUN_TIME_COUNTER_VALUE()      gd32h77x_runtime_cycles()
+/* Sample during ticks as well, so a long-running task cannot hide a wrap. */
+#define traceTASK_INCREMENT_TICK(tick)        ((void)gd32h77x_runtime_cycles())
+#endif
 
 #define configUSE_PREEMPTION                         1
 #define configCPU_CLOCK_HZ                           SystemCoreClock

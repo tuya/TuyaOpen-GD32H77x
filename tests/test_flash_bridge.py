@@ -410,7 +410,7 @@ class TestGd32h77xFlashBridge(unittest.TestCase):
         external = [{"partition": "filesystem", "path": "payload.bin"}]
         mapped = [{"partition": "ecnvm_code", "path": "ecnvm.bin"}]
         with patch.object(bridge, "_extract_validated_package",
-                          return_value=(self.image, external, mapped)), \
+                          return_value=(self.image, external, mapped, None)), \
              patch.object(bridge, "_validate_manifest",
                           side_effect=AssertionError("manifest/device path must not run")), \
              patch.object(bridge, "_dfuse_module",
@@ -617,7 +617,7 @@ class TestGd32h77xFlashBridge(unittest.TestCase):
             },
         }
         with patch.object(bridge, "_extract_validated_package",
-                          return_value=(self.image, [], mapped)), \
+                          return_value=(self.image, [], mapped, None)), \
              patch.object(bridge, "_validate_manifest",
                           return_value=(report, 0x08000000, 0x08010000,
                                         0x10000, {"erase_bytes": 0x10000})), \
@@ -628,7 +628,8 @@ class TestGd32h77xFlashBridge(unittest.TestCase):
             result = bridge.platform_flash(
                 self.using, str(package), "", 0, str(self.root), None)
         self.assertTrue(result["success"], result)
-        self.assertIs(writer.call_args.args[-1], mapped)
+        self.assertIs(writer.call_args.args[-2], mapped)
+        self.assertIsNone(writer.call_args.args[-1])
 
     def test_self_contained_package_flashes_without_sibling_artifacts(self):
         result, _module, lib = self._run_package_flash()

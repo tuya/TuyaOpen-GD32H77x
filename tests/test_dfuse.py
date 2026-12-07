@@ -152,6 +152,7 @@ class DfuSeFlashModel:
         raise AssertionError("unexpected control-in request {}".format(request))
 
 
+
 class TestLibraryDiscovery(unittest.TestCase):
     def test_windows_uses_bundled_absolute_path(self):
         package = types.SimpleNamespace(get_library_path=lambda: Path("C:/SDK/libusb-1.0.dll"))

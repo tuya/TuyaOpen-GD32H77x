@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "vector_partition": "primary",
+  "single_image": false,
+  "cnvm_repair": "disabled",
+  "cnvm_repair_source": {
+    "base": "0x08700000",
+    "size": "0x00020000"
+  }
+}

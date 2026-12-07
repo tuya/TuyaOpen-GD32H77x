@@ -54,8 +54,45 @@ set(GD32H77X_BOARD_DIR "${OPEN_ROOT}/boards/GD32H77X/${PLATFORM_BOARD}")
 set(GD32H77X_BOARD_PLATFORM_CONFIG_DIR "${GD32H77X_BOARD_DIR}/platform_config")
 set(GD32H77X_BOARD_PARTITIONS "${GD32H77X_BOARD_PLATFORM_CONFIG_DIR}/partitions.csv")
 set(GD32H77X_BOARD_DEVICES "${GD32H77X_BOARD_PLATFORM_CONFIG_DIR}/flash_devices.csv")
+set(GD32H77X_BOARD_LAYOUT "${GD32H77X_BOARD_PLATFORM_CONFIG_DIR}/layout.json")
+set(GD32H77X_CHIP_LAYOUT "${GD32H77X_CHIPS_ROOT}/${GD32H77X_TARGET_CHIP}/layout.json")
+if(NOT EXISTS "${GD32H77X_BOARD_LAYOUT}" AND EXISTS "${GD32H77X_CHIP_LAYOUT}")
+    set(GD32H77X_BOARD_LAYOUT "${GD32H77X_CHIP_LAYOUT}")
+endif()
+set(GD32H77X_DIRECT_BOOT FALSE)
+set(GD32H77X_SINGLE_IMAGE FALSE)
+if(EXISTS "${GD32H77X_BOARD_LAYOUT}")
+    file(READ "${GD32H77X_BOARD_LAYOUT}" GD32H77X_BOARD_LAYOUT_JSON)
+    string(JSON GD32H77X_LAYOUT_SCHEMA ERROR_VARIABLE GD32H77X_LAYOUT_SCHEMA_ERROR
+        GET "${GD32H77X_BOARD_LAYOUT_JSON}" schema_version)
+    if(GD32H77X_LAYOUT_SCHEMA_ERROR OR NOT GD32H77X_LAYOUT_SCHEMA EQUAL 1)
+        message(FATAL_ERROR "Invalid layout override schema in ${GD32H77X_BOARD_LAYOUT}")
+    endif()
+    string(JSON GD32H77X_VECTOR_PARTITION ERROR_VARIABLE GD32H77X_VECTOR_PARTITION_ERROR
+        GET "${GD32H77X_BOARD_LAYOUT_JSON}" vector_partition)
+    if(GD32H77X_VECTOR_PARTITION_ERROR OR NOT GD32H77X_VECTOR_PARTITION MATCHES "^(boot|primary)$")
+        message(FATAL_ERROR "layout.json vector_partition must be boot or primary")
+    endif()
+    if(GD32H77X_VECTOR_PARTITION STREQUAL "boot")
+        set(GD32H77X_DIRECT_BOOT TRUE)
+    endif()
+    string(JSON GD32H77X_SINGLE_IMAGE_JSON ERROR_VARIABLE GD32H77X_SINGLE_IMAGE_ERROR
+        GET "${GD32H77X_BOARD_LAYOUT_JSON}" single_image)
+    if(NOT GD32H77X_SINGLE_IMAGE_ERROR)
+        if(NOT GD32H77X_SINGLE_IMAGE_JSON MATCHES "^(0|1|ON|OFF|TRUE|FALSE|true|false)$")
+            message(FATAL_ERROR "layout.json single_image must be boolean")
+        endif()
+        if(GD32H77X_SINGLE_IMAGE_JSON MATCHES "^(1|ON|TRUE|true)$")
+            set(GD32H77X_SINGLE_IMAGE TRUE)
+        endif()
+    endif()
+    if(GD32H77X_SINGLE_IMAGE AND NOT GD32H77X_DIRECT_BOOT)
+        message(FATAL_ERROR "single_image requires vector_partition=boot")
+    endif()
+endif()
 file(GLOB GD32H77X_BOARD_LAYOUT_STATE CONFIGURE_DEPENDS
-    "${GD32H77X_BOARD_PARTITIONS}" "${GD32H77X_BOARD_DEVICES}")
+    "${GD32H77X_BOARD_PARTITIONS}" "${GD32H77X_BOARD_DEVICES}" "${GD32H77X_BOARD_LAYOUT}"
+    "${GD32H77X_CHIP_LAYOUT}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${GD32H77X_LAYOUT_RESOLVER}" "${GD32H77X_DEFAULT_PARTITIONS}"
     "${GD32H77X_DEFAULT_DEVICES}"
@@ -66,6 +103,9 @@ if(EXISTS "${GD32H77X_BOARD_PARTITIONS}")
 endif()
 if(EXISTS "${GD32H77X_BOARD_DEVICES}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GD32H77X_BOARD_DEVICES}")
+endif()
+if(EXISTS "${GD32H77X_BOARD_LAYOUT}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${GD32H77X_BOARD_LAYOUT}")
 endif()
 set(GD32H77X_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/memory")
 if(TOS_PYTHON)
@@ -177,19 +217,24 @@ else()
     set(CNVM_TEXT_INPUTS "*(.text*) *(.rodata*)")
     set(ECNVM_OUTPUT_SECTIONS "")
 endif()
-# GD32H77E boots directly from a full vector table at 0x08000000. H779 keeps
-# the legacy 8-byte boot table at 0x08000000 and its application vectors at
-# 0x08010000.
-if(PLATFORM_CHIP MATCHES "^GD32H77E" AND NOT GD32H77X_UPGRADE_ENABLED)
-    set(GD32H77X_LINKER_VECTOR_BASE "ORIGIN(BOOT)")
-    set(GD32H77X_LINKER_BOOT_TABLE "/DISCARD/ : { *(.boot_table) }")
-    set(GD32H77X_LINKER_VECTOR_OUTPUT "> BOOT")
-    set(GD32H77X_LINKER_BOOT_TABLE_ASSERT "")
-else()
-    set(GD32H77X_LINKER_VECTOR_BASE "ORIGIN(CNVM)")
-    set(GD32H77X_LINKER_BOOT_TABLE ".boot_table : { KEEP(*(.boot_table)) } > BOOT")
-    set(GD32H77X_LINKER_VECTOR_OUTPUT "> CNVM")
-    set(GD32H77X_LINKER_BOOT_TABLE_ASSERT "ASSERT(SIZEOF(.boot_table) == 8, \"boot table must contain SP and reset entry\")")
+# Boot layout is data-driven: layout.json selects the vector partition. Direct
+# boot uses one APP_FLASH image spanning BOOT + CNVM; boot-table layouts keep
+# the legacy 8-byte table and place vectors in CNVM.
+set(APP_FLASH_REGION CNVM)
+set(APP_FLASH_MEMORY "")
+set(BOOTLOADER_SECTION ".bootloader : { KEEP(*(.bootloader.text)) KEEP(*(.bootloader.rodata)) } > BOOT")
+set(BOOT_TABLE_SECTION ".boot_table : { KEEP(*(.boot_table)) } > BOOT")
+set(BOOT_TABLE_ASSERT "ASSERT(SIZEOF(.boot_table) == 8, \"boot table must contain SP and reset entry\")")
+if(GD32H77X_DIRECT_BOOT)
+    set(APP_FLASH_REGION APP_FLASH)
+    set(BOOTLOADER_SECTION "/DISCARD/ : { *(.bootloader.text) *(.bootloader.rodata) }")
+    if(GD32H77X_SINGLE_IMAGE)
+        set(APP_FLASH_MEMORY "")
+    else()
+        set(APP_FLASH_MEMORY "MEMORY { APP_FLASH (rx) : ORIGIN = ORIGIN(BOOT), LENGTH = LENGTH(BOOT) + LENGTH(CNVM) }")
+    endif()
+    set(BOOT_TABLE_SECTION "/DISCARD/ : { *(.boot_table) }")
+    set(BOOT_TABLE_ASSERT "")
 endif()
 set(LINKER "${GD32H77X_GENERATED_DIR}/gd32h77x_linker.ld")
 configure_file("${LINKER_TEMPLATE}" "${LINKER}" @ONLY)
@@ -202,6 +247,12 @@ if(EXISTS "${GD32H77X_BOARD_PARTITIONS}")
 endif()
 if(EXISTS "${GD32H77X_BOARD_DEVICES}")
     list(APPEND GD32H77X_LAYOUT_DEPENDENCIES "${GD32H77X_BOARD_DEVICES}")
+endif()
+if(EXISTS "${GD32H77X_BOARD_LAYOUT}")
+    list(APPEND GD32H77X_LAYOUT_DEPENDENCIES "${GD32H77X_BOARD_LAYOUT}")
+endif()
+if(EXISTS "${GD32H77X_CHIP_LAYOUT}")
+    list(APPEND GD32H77X_LAYOUT_DEPENDENCIES "${GD32H77X_CHIP_LAYOUT}")
 endif()
 set(GD32H77X_MEMORY_INCLUDE_A "${GD32H77X_GENERATED_DIR}/gd32h77x_memory.ldinc")
 set(GD32H77X_MEMORY_INCLUDE_B "${GD32H77X_GENERATED_DIR}/gd32h77x_memory_slot_b.ldinc")
@@ -281,6 +332,7 @@ target_link_libraries(firmware PRIVATE
     gd32h77x_console
     gd32h77x_drivers
     gd32h77x_at
+    gd32h77x_option_bytes
     gd32h77x_upgrade
     ${GD32H77X_PROJECT_LIBRARIES}
     m c gcc
@@ -323,3 +375,19 @@ add_custom_command(TARGET firmware POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E echo "Firmware linked with selected GD32H77X flash layout"
     VERBATIM
 )
+
+if(PLATFORM_BOARD STREQUAL "GD32H77EI_DESK_BUDDY" OR
+        PLATFORM_BOARD STREQUAL "GD32H779I_DESK_BUDDY")
+    set(GD32H77X_HEX_SECTIONS)
+    if(PLATFORM_BOARD STREQUAL "GD32H779I_DESK_BUDDY")
+        # Preserve the H779I first-stage boot sector when flashing this HEX.
+        set(GD32H77X_HEX_SECTIONS --remove-section=.boot_table)
+    endif()
+    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/Watch_RTOS.hex"
+        COMMAND "${CMAKE_OBJCOPY}" -O ihex ${GD32H77X_HEX_SECTIONS} "$<TARGET_FILE:firmware>"
+                "${CMAKE_CURRENT_BINARY_DIR}/Watch_RTOS.hex"
+        DEPENDS firmware
+        COMMENT "Creating GD-Link Intel HEX image"
+        VERBATIM)
+    add_custom_target(watch_rtos_hex ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/Watch_RTOS.hex")
+endif()

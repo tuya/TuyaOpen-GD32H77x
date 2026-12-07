@@ -64,6 +64,102 @@ _UART_ISP_MODULE = None
 _SWD_PACK_NAME = "GigaDevice.GD32H77x_78x_DFP.0.6.1.pack"
 
 
+def _repair_source_plan(report: dict):
+    layout = report.get("layout", {})
+    source = layout.get("cnvm_repair_source")
+    if not isinstance(source, dict) or not source.get("required_disabled"):
+        return None
+    base = int(source["base"])
+    size = int(source["size"])
+    devices = layout.get("devices", [])
+    if isinstance(devices, dict):
+        devices = list(devices.values())
+    ecnvm_devices = [item for item in devices
+                     if isinstance(item, dict) and item.get("region") == "ECNVM"]
+    if len(ecnvm_devices) != 1:
+        raise ValueError("repair source requires exactly one ECNVM device")
+    device = ecnvm_devices[0]
+    erase_bytes = int(device.get("erase_bytes", 0))
+    if (erase_bytes <= 0 or size <= 0 or base % erase_bytes
+            or size % erase_bytes):
+        raise ValueError("repair source does not match ECNVM erase geometry")
+    if base < int(device["cpu_base"]) or base + size > (
+            int(device["cpu_base"]) + int(device["capacity_bytes"])):
+        raise ValueError("repair source is outside the ECNVM device")
+    return {
+        "base": base,
+        "size": size,
+        "erase_bytes": erase_bytes,
+        "swd_erase_bytes": int(device.get("swd_erase_bytes") or erase_bytes),
+    }
+
+
+def _erase_repair_source_dfu(protocol, report: dict, logger=None):
+    plan = _repair_source_plan(report)
+    if plan is None:
+        return None
+    dfuse = _dfuse_module()
+    sectors = dfuse.erase_plan(
+        plan["base"], plan["base"] + plan["size"], plan["erase_bytes"])
+    if logger:
+        logger.info(
+            "Erasing ECNVM repair source 0x{:08X}-0x{:08X} "
+            "({} sectors of {} bytes)".format(
+                plan["base"], plan["base"] + plan["size"],
+                len(sectors), plan["erase_bytes"]))
+    for address in sectors:
+        protocol.erase(address)
+    readback = protocol.read(plan["base"], plan["size"])
+    if any(byte != 0xFF for byte in readback):
+        mismatch = next(index for index, byte in enumerate(readback) if byte != 0xFF)
+        raise RuntimeError(
+            "ECNVM repair source erase verification failed at 0x{:08X}".format(
+                plan["base"] + mismatch))
+    if logger:
+        logger.info("ECNVM repair source verified erased")
+    return plan
+
+
+def _erase_repair_source_swd(pyocd, common, pack, target, frequency, probe_id,
+                             isolated, env, report: dict, logger=None):
+    plan = _repair_source_plan(report)
+    if plan is None:
+        return None
+    erase_bytes = int(plan["swd_erase_bytes"])
+    if (erase_bytes <= 0 or plan["base"] % erase_bytes
+            or plan["size"] % erase_bytes):
+        raise ValueError("repair source does not match SWD ECNVM erase geometry")
+    payload = isolated / "repair-source.bin"
+    payload.write_bytes(b"\xFF" * plan["size"])
+    command = [*pyocd, "flash", *common,
+        "-M", "attach", "-f", frequency,
+        "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
+        "-O", "keep_unwritten=false", "-O", "smart_flash=false",
+        "-O", "resume_on_disconnect=false", "-e", "sector",
+        "--format", "bin", "--base-address", "0x{:08X}".format(plan["base"]),
+        "--pack", pack, "--target", target, "--probe", probe_id,
+        "--no-wait", "--no-reset", str(payload)]
+    ret, output = _run_pyocd(command, logger, isolated, env)
+    if ret != 0:
+        raise RuntimeError(f"SWD repair-source erase failed: {output or ret}")
+    readback = isolated / "repair-source-readback.bin"
+    ret, output = _run_pyocd(
+        [*pyocd, "commander", *common,
+         "-M", "attach", "-f", frequency,
+         "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
+         "-O", "resume_on_disconnect=false", "--pack", pack, "--target", target,
+         "--probe", probe_id, "--no-wait", "--command",
+         "savemem 0x{:08X} {} {}".format(plan["base"], plan["size"], readback)],
+        logger, isolated, env)
+    if ret != 0 or not readback.is_file():
+        raise RuntimeError(f"SWD repair-source readback failed: {output or ret}")
+    if any(byte != 0xFF for byte in readback.read_bytes()):
+        raise RuntimeError("SWD repair-source erase verification failed")
+    if logger:
+        logger.info("ECNVM repair source verified erased over SWD")
+    return plan
+
+
 def _resolve_swd_pack(config=None) -> str:
     """Resolve the approved DFP with environment override and local auto-discovery."""
     configured = ((config or {}).get("CONFIG_FLASH_SWD_PACK", "").strip()
@@ -553,7 +649,33 @@ def _extract_validated_package(package: Path, boards_root: str, using_data: dict
         destination = extract_root / filename
         shutil.copyfile(item["path"], destination)
         item["path"] = str(destination)
-    return staged_bin, package_result.get("external_payloads", []), mapped_payloads
+    factory_metadata = package_result.get("factory_metadata")
+    if factory_metadata is not None:
+        factory_metadata = dict(factory_metadata)
+        metadata_path = Path(factory_metadata.get("path", ""))
+        if not metadata_path.is_file():
+            raise ValueError("QIO package factory metadata payload is missing")
+        factory_metadata["path"] = str(metadata_path)
+    return (staged_bin, package_result.get("external_payloads", []),
+            mapped_payloads, factory_metadata)
+
+
+def _factory_metadata_plan(report: dict, metadata: dict | None):
+    if metadata is None:
+        return None
+    path = Path(metadata.get("path", ""))
+    partition = report.get("layout", {}).get("partitions", {}).get("metadata")
+    if not path.is_file() or not isinstance(partition, dict):
+        raise ValueError("factory metadata payload or metadata partition is missing")
+    payload = path.read_bytes()
+    base = int(partition["logical_base"])
+    size = int(partition["size_bytes"])
+    erase_bytes = int(partition["erase_bytes"])
+    if (len(payload) != size or metadata.get("size_bytes") != size
+            or metadata.get("sha256") != hashlib.sha256(payload).hexdigest()
+            or erase_bytes <= 0 or base % erase_bytes or size % erase_bytes):
+        raise ValueError("factory metadata payload differs from the current metadata partition")
+    return path, base, size, erase_bytes
 
 
 def _factory_write_ranges(layout: dict) -> list:
@@ -566,7 +688,11 @@ def _factory_write_ranges(layout: dict) -> list:
     if not isinstance(partitions, dict) or not isinstance(devices, dict):
         raise ValueError("Resolved layout has invalid device or partition tables")
     ranges = []
-    for partition_name in ("boot", "primary"):
+    flash_image = layout.get("flash_image", {})
+    partition_names = ("boot",) if (
+        flash_image.get("single_image") or
+        flash_image.get("primary_partition") == "boot") else ("boot", "primary")
+    for partition_name in partition_names:
         partition = partitions.get(partition_name)
         if not isinstance(partition, dict):
             raise ValueError(f"Resolved layout is missing the {partition_name} partition")
@@ -822,7 +948,7 @@ def _dfu_ecnvm_plan(report, mapped_payloads):
 
 
 def _flash_dfu(config, report, image, start, limit, capacity, device_geometry,
-               usb_path, logger, mapped_payloads=None):
+               usb_path, logger, mapped_payloads=None, factory_metadata=None):
     dfuse = _dfuse_module()
     vendor, product = _dfu_identity(config)
     alt = int(config.get("CONFIG_FLASH_DFU_ALT", "0") or "0", 0)
@@ -834,6 +960,7 @@ def _flash_dfu(config, report, image, start, limit, capacity, device_geometry,
     verify = _boolean(config, "CONFIG_FLASH_VERIFY", True)
     leave = _boolean(config, "CONFIG_FLASH_DFU_LEAVE", False)
     ecnvm_plan = _dfu_ecnvm_plan(report, mapped_payloads)
+    metadata_plan = _factory_metadata_plan(report, factory_metadata)
 
     temp_image, transfer_size = _create_padded_image(image, capacity, erase_bytes)
     lib = None
@@ -869,6 +996,8 @@ def _flash_dfu(config, report, image, start, limit, capacity, device_geometry,
                                        interface["transfer_size"],
                                        log=(logger.info if logger else None))
         protocol.settle()
+
+        _erase_repair_source_dfu(protocol, report, logger)
 
         if ecnvm_plan is not None:
             ecnvm_path, ecnvm_start, ecnvm_capacity, ecnvm_erase_bytes = ecnvm_plan
@@ -945,15 +1074,38 @@ def _flash_dfu(config, report, image, start, limit, capacity, device_geometry,
                 raise RuntimeError(
                     "CNVM readback mismatch at 0x{:08X}".format(start + mismatch))
 
+        if metadata_plan is not None:
+            metadata_path, metadata_base, metadata_size, metadata_erase = metadata_plan
+            metadata_payload = Path(metadata_path).read_bytes()
+            metadata_sectors = dfuse.erase_plan(
+                metadata_base, metadata_base + metadata_size, metadata_erase)
+            if logger:
+                logger.info(
+                    "Erasing {} metadata sectors of {} bytes from 0x{:08X}".format(
+                        len(metadata_sectors), metadata_erase, metadata_base))
+            for address in metadata_sectors:
+                protocol.erase(address)
+            protocol.write(metadata_base, metadata_payload)
+            metadata_readback = protocol.read(metadata_base, metadata_size)
+            if metadata_readback != metadata_payload:
+                mismatch = next((index for index, (left, right)
+                                 in enumerate(zip(metadata_readback, metadata_payload))
+                                 if left != right),
+                                min(len(metadata_readback), len(metadata_payload)))
+                raise RuntimeError(
+                    "metadata readback mismatch at 0x{:08X}".format(metadata_base + mismatch))
+
         if leave:
             if logger:
                 logger.info("Verification complete; requesting application start via DfuSe leave")
             protocol.leave()
-        if ecnvm_plan is not None:
+        if ecnvm_plan is not None or metadata_plan is not None:
             message = ("DfuSe CNVM+ECNVM download and verification complete"
                        if verify else
                        "DfuSe CNVM+ECNVM download complete; ECNVM readback verified, "
                        "CNVM verification disabled by internal flash policy")
+            if metadata_plan is not None:
+                message += "; factory metadata committed"
         else:
             message = ("DfuSe download and verification complete" if verify else
                        "DfuSe download complete; readback verification disabled by internal flash policy")
@@ -973,6 +1125,10 @@ def _flash_dfu(config, report, image, start, limit, capacity, device_geometry,
 
 def _flash_uart(config, report, current_layout, image, external_payloads,
                 port, baud, start, limit, capacity, device_geometry, logger):
+    if _repair_source_plan(report) is not None:
+        raise ValueError(
+            "UART ROM ISP cannot erase the ECNVM repair source; "
+            "use SWD or DFU for this layout")
     uart = _uart_isp_module()
     try:
         expected_id = _hex_config_bytes(
@@ -1149,7 +1305,7 @@ def _flash_uart(config, report, current_layout, image, external_payloads,
 # ---------------------------------------------------------------------------
 
 def _flash_swd(config, report, image, port, start, limit, capacity, logger,
-               mapped_payloads=None):
+               mapped_payloads=None, factory_metadata=None):
     try:
         pyocd_version = importlib.metadata.version("pyocd")
     except importlib.metadata.PackageNotFoundError:
@@ -1187,6 +1343,7 @@ def _flash_swd(config, report, image, port, start, limit, capacity, logger,
     }
     pack_info = _validate_swd_pack(platform_root, pack, target, geometry)
     mapped_payloads = mapped_payloads or []
+    metadata_plan = _factory_metadata_plan(report, factory_metadata)
     ecnvm_plan = None
     if mapped_payloads:
         entries = report.get("layout", {}).get("devices", [])
@@ -1277,6 +1434,11 @@ def _flash_swd(config, report, image, port, start, limit, capacity, logger,
             raise RuntimeError("pyOCD probe discovery failed: {}".format(probe_doc.get("error", "unknown error")))
         probe_id = _select_swd_probe(probes, probe_hint)
 
+        _erase_repair_source_swd(
+            pyocd, common, pack, target,
+            config["CONFIG_FLASH_SWD_FREQUENCY_HZ"], probe_id,
+            isolated, env, report, logger)
+
         if ecnvm_plan is not None:
             ecnvm_path, ecnvm_geometry, ecnvm_pack_info = ecnvm_plan
             ecnvm_capacity = int(report["layout"]["partitions"]["ecnvm_code"]["size_bytes"])
@@ -1355,11 +1517,43 @@ def _flash_swd(config, report, image, port, start, limit, capacity, logger,
                 if not readback_path.is_file() or readback_path.read_bytes() != payload:
                     return {"success": False,
                             "message": "CNVM readback mismatch across the sector-padded boot/primary image"}
+            if metadata_plan is not None:
+                metadata_path, metadata_base, metadata_size, _metadata_erase = metadata_plan
+                metadata_payload = Path(metadata_path).read_bytes()
+                metadata_command = [*pyocd, "flash", *common,
+                    "-M", "attach",
+                    "-f", config["CONFIG_FLASH_SWD_FREQUENCY_HZ"],
+                    "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
+                    "-O", "keep_unwritten=false",
+                    "-O", "smart_flash=false", "-O", "resume_on_disconnect=false",
+                    "-e", "sector", "--format", "bin", "--base-address",
+                    "0x{:08X}".format(metadata_base), "--pack", pack,
+                    "--target", target, "--probe", probe_id, "--no-wait", "--no-reset",
+                    metadata_path]
+                ret, output = _run_pyocd(metadata_command, logger, isolated, env)
+                if ret != 0:
+                    return {"success": False, "message": f"factory metadata flash failed: {output or ret}"}
+                metadata_readback = isolated / "metadata-readback.bin"
+                metadata_read_cmd = [*pyocd, "commander", *common,
+                    "-M", "attach",
+                    "-f", config["CONFIG_FLASH_SWD_FREQUENCY_HZ"],
+                    "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
+                    "-O", "resume_on_disconnect=false", "--pack", pack,
+                    "--target", target, "--probe", probe_id, "--no-wait",
+                    "--command", "savemem 0x{:08X} {} metadata-readback.bin".format(
+                        metadata_base, metadata_size)]
+                ret, output = _run_pyocd(metadata_read_cmd, logger, isolated, env)
+                if (ret != 0 or not metadata_readback.is_file()
+                        or metadata_readback.read_bytes() != metadata_payload):
+                    return {"success": False,
+                            "message": f"factory metadata readback failed: {output or ret}"}
             if _boolean(config, "CONFIG_FLASH_VERIFY", True):
                 message = f"SWD download complete; {transfer_size} padded CNVM bytes read back and verified"
             else:
                 message = ("SWD download complete; readback verification skipped by "
                            "GD32H77X_FLASH_VERIFY=0")
+            if metadata_plan is not None:
+                message += "; factory metadata committed"
             return {"success": True, "message": message}
         finally:
             if os.path.exists(temp_image):
@@ -1618,14 +1812,19 @@ def platform_flash(using_data, binfile, port, baud, boards_root, logger,
             raise ValueError(
                 "GD32H77X -b/--baud is only valid with the uart backend; "
                 f"selected backend is {backend}")
+        current_layout = _resolve_current_layout(
+            boards_root,
+            using_data.get("CONFIG_BOARD_CHOICE", ""),
+            _chip_from_using(using_data))
         artifact = Path(binfile)
         if not artifact.is_file():
             raise ValueError(f"Firmware artifact not found: {artifact}")
         external_payloads = []
         mapped_payloads = []
+        factory_metadata = None
         if zipfile.is_zipfile(artifact) or artifact.suffix.lower() == ".tufw":
             package_temp = tempfile.TemporaryDirectory(prefix="gd32h77x-qio-package-")
-            image, external_payloads, mapped_payloads = _extract_validated_package(
+            image, external_payloads, mapped_payloads, factory_metadata = _extract_validated_package(
                 artifact, boards_root, using_data, Path(package_temp.name))
         elif artifact.suffix.lower() == ".bin":
             image = artifact
@@ -1646,6 +1845,12 @@ def platform_flash(using_data, binfile, port, baud, boards_root, logger,
         if mapped_payloads and backend not in ("swd", "dfu"):
             raise ValueError(
                 "ECNVM executable payloads require the swd or dfu backend; no probe opened")
+        if factory_metadata is not None and backend not in ("swd", "dfu"):
+            raise ValueError(
+                "QIO factory metadata requires the swd or dfu backend; no device opened")
+        if external_payloads and factory_metadata is not None:
+            raise ValueError(
+                "QIO factory metadata cannot be combined with external OSPI payloads")
         image_size = image.stat().st_size
         if image_size <= 0 or image_size > capacity:
             raise ValueError(
@@ -1665,11 +1870,7 @@ def platform_flash(using_data, binfile, port, baud, boards_root, logger,
                     device_geometry.get("erase_bytes"),
                     device_geometry.get("vendor_algorithm") or "-"))
 
-        current_layout = None
         if external_payloads:
-            current_layout = _resolve_current_layout(
-                boards_root, using_data.get("CONFIG_BOARD_CHOICE", ""),
-                _chip_from_using(using_data))
             layout = current_layout.get("layout", {})
             devices = layout.get("devices", [])
             if isinstance(devices, list):
@@ -1703,6 +1904,7 @@ def platform_flash(using_data, binfile, port, baud, boards_root, logger,
                     "External OSPI payloads require the swd or uart backend; "
                     "DFU mode cannot write NOR. "
                     "No device was opened or flash range modified.")
+
             if backend == "swd":
                 return _flash_swd_with_ospi(
                     config, report, current_layout=current_layout,
@@ -1715,13 +1917,15 @@ def platform_flash(using_data, binfile, port, baud, boards_root, logger,
 
         if backend == "dfu":
             return _flash_dfu(config, report, image, start, limit, capacity,
-                              device_geometry, port, logger, mapped_payloads)
+                              device_geometry, port, logger, mapped_payloads,
+                              factory_metadata)
         if backend == "uart":
             return _flash_uart(
                 config, report, None, image, [], port, baud,
                 start, limit, capacity, device_geometry, logger)
         return _flash_swd(config, report, image, port,
-                          start, limit, capacity, logger, mapped_payloads)
+                          start, limit, capacity, logger, mapped_payloads,
+                          factory_metadata)
     except Exception as exc:  # bridge contract reports failures to tos.py
         return {"success": False, "message": str(exc)}
     finally:

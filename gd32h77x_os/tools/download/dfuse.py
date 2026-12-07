@@ -679,6 +679,7 @@ class UsbDevice:
                    timeout_ms: int) -> bytes:
         return self._control_in(bm, request, value, index, length, timeout_ms)
 
+
     def _control_in(self, bm: int, request: int, value: int, index: int, length: int,
                     timeout_ms: int) -> bytes:
         buffer = (ctypes.c_uint8 * max(length, 1))()

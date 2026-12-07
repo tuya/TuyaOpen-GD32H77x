@@ -12,6 +12,7 @@
 #include "gd32h77x_ecnvm.h"
 #include "gd32h77x_status.h"
 #include "gd32h77x_upgrade.h"
+#include "gd32h77x_option_bytes.h"
 
 extern void app_entry(void *argument);
 extern uint32_t __vector_base[];
@@ -41,6 +42,18 @@ int main(void)
     SCB_EnableICache();
 #endif
     gd32h77x_platform_init();
+    const gd32h77x_option_bytes_result_t option_result =
+        gd32h77x_option_bytes_ensure_safe();
+    if (option_result == GD32H77X_OPTION_BYTES_RESET_REQUIRED) {
+        __DSB();
+        NVIC_SystemReset();
+    }
+    if (option_result == GD32H77X_OPTION_BYTES_POWER_CYCLE_REQUIRED) {
+        gd32h77x_platform_panic("CNVM option bytes require a full power cycle");
+    }
+    if (option_result == GD32H77X_OPTION_BYTES_ERROR) {
+        gd32h77x_platform_panic("CNVM option-byte migration failed");
+    }
     if (gd32h77x_upgrade_init() != GD32H77X_STATUS_OK) {
         gd32h77x_platform_panic("upgrade initialization failed");
     }

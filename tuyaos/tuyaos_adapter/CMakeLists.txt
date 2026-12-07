@@ -17,6 +17,7 @@ target_include_directories(gd32h77x_tuyaos_adapter_headers INTERFACE
     "${CMAKE_CURRENT_LIST_DIR}/include/spi"
     "${CMAKE_CURRENT_LIST_DIR}/include/dvp"
     "${CMAKE_CURRENT_LIST_DIR}/include/dma2d"
+    "${CMAKE_CURRENT_LIST_DIR}/include/rtc"
     "${CMAKE_CURRENT_LIST_DIR}/include/driver"
     "${CMAKE_CURRENT_LIST_DIR}/../../../gd32h77x_os/components/fatfs"
     "${CMAKE_CURRENT_LIST_DIR}/include/wifi"
@@ -62,6 +63,12 @@ target_sources(gd32h77x_tuyaos_adapter INTERFACE
     "${CMAKE_CURRENT_LIST_DIR}/src/driver/tkl_bluetooth.c"
     ${TUYAOS_UTILITY_SOURCES}
 )
+
+if(CONFIG_ENABLE_RTC)
+    target_sources(gd32h77x_tuyaos_adapter INTERFACE
+        "${CMAKE_CURRENT_LIST_DIR}/src/driver/tkl_rtc.c"
+    )
+endif()
 
 target_sources(gd32h77x_tuyaos_adapter INTERFACE
     "${CMAKE_CURRENT_LIST_DIR}/src/system/tkl_fs.c"

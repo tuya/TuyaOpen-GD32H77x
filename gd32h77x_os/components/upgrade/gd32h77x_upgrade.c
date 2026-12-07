@@ -1201,21 +1201,26 @@ static void gd32h77x_upgrade_buffer_release(void)
     s_ota.write_unit = 0U;
 }
 
+#define GD32H77X_UPGRADE_REPAIR_MASK \
+    (NVMC_OBREPCTL_EFT_DIEEN | NVMC_OBREPCTL_EFT_PORRSTREPDIS | \
+     NVMC_OBREPCTL_EFT_SYSRSTREPDIS)
+#define GD32H77X_UPGRADE_REPAIR_SAFE \
+    (NVMC_OBREPCTL_EFT_PORRSTREPDIS | NVMC_OBREPCTL_EFT_SYSRSTREPDIS)
+
 gd32h77x_status_t gd32h77x_upgrade_init(void)
 {
-    if ((NVMC_OBREPCTL_EFT & NVMC_OBREPCTL_EFT_DIEEN) == 0U) {
-        UPG_LOG("DIEEN=0; full A/B flash range available");
-        return GD32H77X_STATUS_OK;
+#if GD32H77X_LAYOUT_CNVM_REPAIR_REQUIRED_DISABLED
+    const uint32_t repair = NVMC_OBREPCTL_EFT & GD32H77X_UPGRADE_REPAIR_MASK;
+    if (repair != GD32H77X_UPGRADE_REPAIR_SAFE) {
+        UPG_LOG("unsafe CNVM repair config OBREPCTL_EFT=0x%08lx; "
+                "require PORRSTREPDIS=1 SYSRSTREPDIS=1 DIEEN=0",
+                (unsigned long)NVMC_OBREPCTL_EFT);
+        return GD32H77X_STATUS_NOT_READY;
     }
-
-    UPG_LOG("DIEEN=1; disabling once to expose full A/B ECNVM range");
-    nvmc_ob_unlock();
-    const nvmc_ob_state_enum state = nvmc_ob_data_integrity_enhance_mode_disable();
-    nvmc_ob_lock();
-    UPG_LOG("DIEEN update state=%d; full power cycle required", (int)state);
-    if (state != NVMC_OB_READY) {
-        return GD32H77X_STATUS_IO_ERROR;
-    }
+    UPG_LOG("CNVM repair disabled; full A/B ECNVM range available");
+#else
+    UPG_LOG("CNVM repair remains enabled for this layout");
+#endif
     return GD32H77X_STATUS_OK;
 }
 
@@ -1239,10 +1244,13 @@ gd32h77x_status_t gd32h77x_upgrade_start(uint32_t image_size)
     if (!gd32h77x_cnvm_is_initialized() || !gd32h77x_ecnvm_is_initialized()) {
         return GD32H77X_STATUS_NOT_READY;
     }
-    if ((NVMC_OBREPCTL_EFT & NVMC_OBREPCTL_EFT_DIEEN) != 0U) {
-        UPG_LOG("DIEEN still active; power cycle required before OTA");
+#if GD32H77X_LAYOUT_CNVM_REPAIR_REQUIRED_DISABLED
+    if ((NVMC_OBREPCTL_EFT & GD32H77X_UPGRADE_REPAIR_MASK) !=
+        GD32H77X_UPGRADE_REPAIR_SAFE) {
+        UPG_LOG("unsafe CNVM repair config; power-cycle migration required before OTA");
         return GD32H77X_STATUS_NOT_READY;
     }
+#endif
 
     uint32_t write_unit = GD32H77X_UPGRADE_PREFERRED_WRITE_UNIT;
     uint8_t *buffer = pvPortMalloc(write_unit);
