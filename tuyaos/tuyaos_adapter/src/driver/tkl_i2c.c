@@ -27,7 +27,6 @@
 #include "tuya_error_code.h"
 
 #define GD32H77X_I2C_TIMEOUT_MS          100U
-#define GD32H77X_I2C_SLOW_MS             10U
 #define GD32H77X_I2C_RECOVERY_RETRIES    2U
 
 typedef struct {
@@ -159,10 +158,6 @@ static void __i2c_configure_peripheral(TUYA_I2C_NUM_E port)
     i2c_analog_noise_filter_enable(periph);
     i2c_reload_disable(periph);
     i2c_enable(periph);
-    PR_DEBUG("i2c%u cfg periph=0x%08X speed=%u kernel=%u psc=%u timing=0x%08X cfg3=0x%08X",
-              (unsigned)port, (unsigned)periph, (unsigned)s_i2c[port].speed,
-              (unsigned)kernel, (unsigned)(prescaler - 1U),
-              (unsigned)I2C_TIMING(periph), (unsigned)RCU_CFG3);
     __i2c_clear_errors(periph);
     i2c_flag_clear(periph, I2C_FLAG_STPDET);
     i2c_reload_disable(periph);
@@ -269,11 +264,6 @@ static void __i2c_gpio_config(TUYA_I2C_NUM_E port)
     gpio_af_set(sda->port, sda->af, sda->pin);
     gpio_mode_set(sda->port, GPIO_MODE_INPUT, GPIO_PUPD_PULLUP, sda->pin);
     tkl_system_sleep(2U);
-    PR_DEBUG("i2c%u pre-recovery bus raw=0x%08X scl=%u sda=%u",
-              (unsigned)port, (unsigned)GPIO_ISTAT(scl->port),
-              (unsigned)((GPIO_ISTAT(scl->port) & scl->pin) != 0U),
-              (unsigned)((GPIO_ISTAT(sda->port) & sda->pin) != 0U));
-
     if ((GPIO_ISTAT(sda->port) & sda->pin) == 0U) {
         gpio_bit_set(scl->port, scl->pin);
         gpio_mode_set(scl->port, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, scl->pin);
@@ -301,11 +291,6 @@ static void __i2c_gpio_config(TUYA_I2C_NUM_E port)
     }
 
     gpio_mode_set(scl->port, GPIO_MODE_INPUT, GPIO_PUPD_PULLUP, scl->pin);
-    PR_DEBUG("i2c%u post-recovery bus scl=%u sda=%u",
-              (unsigned)port,
-              (unsigned)((GPIO_ISTAT(scl->port) & scl->pin) != 0U),
-              (unsigned)((GPIO_ISTAT(sda->port) & sda->pin) != 0U));
-
     __i2c_apply_pin(scl);
     __i2c_apply_pin(sda);
 }
@@ -569,18 +554,11 @@ static OPERATE_RET __i2c_master_receive(TUYA_I2C_NUM_E port, uint16_t dev_addr,
 OPERATE_RET tkl_i2c_master_send(TUYA_I2C_NUM_E port, uint16_t dev_addr,
                                 const void *data, uint32_t size, BOOL_T xfer_pending)
 {
-    uint32_t start_ms = (uint32_t)tkl_system_get_millisecond();
     OPERATE_RET rt = __i2c_lock_bus(port);
     if (rt != OPRT_OK) return rt;
 
     bool continuing = s_i2c[port].pending != 0U;
     rt = __i2c_master_send(port, dev_addr, data, size, xfer_pending);
-    uint32_t elapsed_ms = (uint32_t)tkl_system_get_millisecond() - start_ms;
-    if (elapsed_ms >= GD32H77X_I2C_SLOW_MS) {
-        PR_DEBUG("i2c%u send slow addr=0x%02X len=%u elapsed=%lums status=%d",
-                 (unsigned)port, (unsigned)dev_addr, (unsigned)size,
-                 (unsigned long)elapsed_ms, (int)rt);
-    }
     __i2c_unlock_bus(port, continuing, rt);
     return rt;
 }
@@ -588,18 +566,11 @@ OPERATE_RET tkl_i2c_master_send(TUYA_I2C_NUM_E port, uint16_t dev_addr,
 OPERATE_RET tkl_i2c_master_receive(TUYA_I2C_NUM_E port, uint16_t dev_addr,
                                    void *data, uint32_t size, BOOL_T xfer_pending)
 {
-    uint32_t start_ms = (uint32_t)tkl_system_get_millisecond();
     OPERATE_RET rt = __i2c_lock_bus(port);
     if (rt != OPRT_OK) return rt;
 
     bool continuing = s_i2c[port].pending != 0U;
     rt = __i2c_master_receive(port, dev_addr, data, size, xfer_pending);
-    uint32_t elapsed_ms = (uint32_t)tkl_system_get_millisecond() - start_ms;
-    if (elapsed_ms >= GD32H77X_I2C_SLOW_MS) {
-        PR_DEBUG("i2c%u receive slow addr=0x%02X len=%u elapsed=%lums status=%d",
-                 (unsigned)port, (unsigned)dev_addr, (unsigned)size,
-                 (unsigned long)elapsed_ms, (int)rt);
-    }
     __i2c_unlock_bus(port, continuing, rt);
     return rt;
 }
