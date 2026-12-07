@@ -36,12 +36,14 @@ typedef struct {
     uint32_t quantum_us;
     uint8_t initialized;
     uint8_t running;
+    uint8_t counter_mode;
+    uint32_t counter_hz;
 } GD32H77X_TKL_TIMER_T;
 
 static GD32H77X_TKL_TIMER_T s_timers[GD32H77X_TKL_TIMER_COUNT] = {
-    {TIMER3, RCU_TIMER3, TIMER3_IRQn, {0}, 0U, 1U, 0U, 0U},
-    {TIMER4, RCU_TIMER4, TIMER4_IRQn, {0}, 0U, 1U, 0U, 0U},
-    {TIMER6, RCU_TIMER6, TIMER6_IRQn, {0}, 0U, 1U, 0U, 0U},
+    {TIMER3, RCU_TIMER3, TIMER3_IRQn, {0}, 0U, 1U, 0U, 0U, 0U, 0U},
+    {TIMER4, RCU_TIMER4, TIMER4_IRQn, {0}, 0U, 1U, 0U, 0U, 0U, 0U},
+    {TIMER6, RCU_TIMER6, TIMER6_IRQn, {0}, 0U, 1U, 0U, 0U, 0U, 0U},
 };
 
 static uint32_t __timer_clock(uint32_t timer)
@@ -110,6 +112,8 @@ OPERATE_RET tkl_timer_init(TUYA_TIMER_NUM_E timer_id, TUYA_TIMER_BASE_CFG_T *cfg
     timer->interval_us = 0U;
     timer->quantum_us = 1U;
     timer->running = 0U;
+    timer->counter_mode = 0U;
+    timer->counter_hz = 0U;
     timer->initialized = 1U;
     NVIC_ClearPendingIRQ(timer->irqn);
     NVIC_SetPriority(timer->irqn, GD32H77X_TKL_TIMER_PRIORITY);
@@ -162,6 +166,8 @@ OPERATE_RET tkl_timer_start(TUYA_TIMER_NUM_E timer_id, uint32_t us)
 
     timer->interval_us = us;
     timer->quantum_us = quantum_us;
+    timer->counter_mode = 0U;
+    timer->counter_hz = 0U;
     timer_interrupt_flag_clear(timer->timer, TIMER_INT_FLAG_UP);
     timer_interrupt_enable(timer->timer, TIMER_INT_UP);
     NVIC_ClearPendingIRQ(timer->irqn);
@@ -201,6 +207,74 @@ OPERATE_RET tkl_timer_deinit(TUYA_TIMER_NUM_E timer_id)
     timer->initialized = 0U;
     memset(&timer->cfg, 0, sizeof(timer->cfg));
     timer->interval_us = 0U;
+    timer->counter_mode = 0U;
+    timer->counter_hz = 0U;
+    return OPRT_OK;
+}
+
+OPERATE_RET tkl_timer_counter_init(TUYA_TIMER_NUM_E timer_id, uint32_t frequency_hz)
+{
+    GD32H77X_TKL_TIMER_T *timer = __timer_get(timer_id);
+    timer_parameter_struct timer_cfg;
+    uint32_t timer_clock;
+    uint32_t divider;
+
+    if (timer == NULL || frequency_hz == 0U) {
+        return OPRT_INVALID_PARM;
+    }
+    if (timer->initialized) {
+        (void)tkl_timer_deinit(timer_id);
+    }
+
+    timer_clock = __timer_clock(timer->timer);
+    divider = (timer_clock + frequency_hz / 2U) / frequency_hz;
+    if (timer_clock == 0U || divider == 0U || divider > 0x10000U) {
+        return OPRT_NOT_SUPPORTED;
+    }
+
+    rcu_periph_clock_enable(timer->rcu);
+    timer_deinit(timer->timer);
+    timer_struct_para_init(&timer_cfg);
+    timer_cfg.prescaler = divider - 1U;
+    timer_cfg.alignedmode = TIMER_COUNTER_EDGE;
+    timer_cfg.counterdirection = TIMER_COUNTER_UP;
+    timer_cfg.period = 0xFFFFU;
+    timer_cfg.clockdivision = TIMER_CKDIV_DIV1;
+    timer_cfg.repetitioncounter = 0U;
+    timer_init(timer->timer, &timer_cfg);
+    timer_enable(timer->timer);
+
+    timer->initialized = 1U;
+    timer->running = 1U;
+    timer->counter_mode = 1U;
+    timer->counter_hz = timer_clock / divider;
+    return OPRT_OK;
+}
+
+OPERATE_RET tkl_timer_counter_get(TUYA_TIMER_NUM_E timer_id, uint32_t *counter)
+{
+    GD32H77X_TKL_TIMER_T *timer = __timer_get(timer_id);
+
+    if (timer == NULL || counter == NULL || !timer->initialized || !timer->counter_mode) {
+        return OPRT_INVALID_PARM;
+    }
+    *counter = timer_counter_read(timer->timer);
+    return OPRT_OK;
+}
+
+OPERATE_RET tkl_timer_counter_deinit(TUYA_TIMER_NUM_E timer_id)
+{
+    GD32H77X_TKL_TIMER_T *timer = __timer_get(timer_id);
+
+    if (timer == NULL || !timer->initialized || !timer->counter_mode) {
+        return OPRT_INVALID_PARM;
+    }
+    timer_disable(timer->timer);
+    timer_deinit(timer->timer);
+    timer->initialized = 0U;
+    timer->running = 0U;
+    timer->counter_mode = 0U;
+    timer->counter_hz = 0U;
     return OPRT_OK;
 }
 

@@ -12,6 +12,9 @@
  */
 
 #include "tkl_i2c.h"
+
+#if defined(ENABLE_I2C) && (ENABLE_I2C == 1)
+
 #include "tal_api.h"
 
 #ifdef BIT
@@ -23,7 +26,9 @@
 #include "tkl_system.h"
 #include "tuya_error_code.h"
 
-#define GD32H77X_I2C_TIMEOUT_MS          20U
+#define GD32H77X_I2C_TIMEOUT_MS          100U
+#define GD32H77X_I2C_SLOW_MS             10U
+#define GD32H77X_I2C_RECOVERY_RETRIES    2U
 
 typedef struct {
     uint32_t port;
@@ -38,8 +43,11 @@ typedef struct {
 
 typedef struct {
     uint32_t periph;
+    MUTEX_HANDLE lock;
+    uint32_t users;
     uint8_t initialized;
     uint8_t pending;
+    uint8_t consecutive_timeouts;
     uint32_t speed;
     uint32_t transfer_count;
 } GD32H77X_I2C_STATE;
@@ -151,7 +159,7 @@ static void __i2c_configure_peripheral(TUYA_I2C_NUM_E port)
     i2c_analog_noise_filter_enable(periph);
     i2c_reload_disable(periph);
     i2c_enable(periph);
-    PR_NOTICE("i2c%u cfg periph=0x%08X speed=%u kernel=%u psc=%u timing=0x%08X cfg3=0x%08X",
+    PR_DEBUG("i2c%u cfg periph=0x%08X speed=%u kernel=%u psc=%u timing=0x%08X cfg3=0x%08X",
               (unsigned)port, (unsigned)periph, (unsigned)s_i2c[port].speed,
               (unsigned)kernel, (unsigned)(prescaler - 1U),
               (unsigned)I2C_TIMING(periph), (unsigned)RCU_CFG3);
@@ -170,6 +178,11 @@ static OPERATE_RET __i2c_wait_flag(uint32_t periph, uint32_t flag)
         }
         if ((uint32_t)tkl_system_get_millisecond() - start_ms >=
             GD32H77X_I2C_TIMEOUT_MS) {
+            /* The caller may have been preempted just before the peripheral
+             * published the final flag. Re-read it once before failing. */
+            if (i2c_flag_get(periph, flag) == SET) {
+                return OPRT_OK;
+            }
             PR_ERR("i2c wait flag timeout periph=0x%08X flag=0x%08X stat=0x%08X ctl0=0x%08X ctl1=0x%08X",
                    (unsigned)periph, (unsigned)flag, (unsigned)I2C_STAT(periph),
                    (unsigned)I2C_CTL0(periph), (unsigned)I2C_CTL1(periph));
@@ -205,10 +218,6 @@ static OPERATE_RET __i2c_finish(uint32_t periph, BOOL_T xfer_pending)
         if (rt == OPRT_OK) {
             i2c_flag_clear(periph, I2C_FLAG_STPDET);
         }
-    }
-
-    if (rt != OPRT_OK) {
-        __i2c_clear_errors(periph);
     }
 
     return rt;
@@ -260,7 +269,7 @@ static void __i2c_gpio_config(TUYA_I2C_NUM_E port)
     gpio_af_set(sda->port, sda->af, sda->pin);
     gpio_mode_set(sda->port, GPIO_MODE_INPUT, GPIO_PUPD_PULLUP, sda->pin);
     tkl_system_sleep(2U);
-    PR_NOTICE("i2c%u pre-recovery bus raw=0x%08X scl=%u sda=%u",
+    PR_DEBUG("i2c%u pre-recovery bus raw=0x%08X scl=%u sda=%u",
               (unsigned)port, (unsigned)GPIO_ISTAT(scl->port),
               (unsigned)((GPIO_ISTAT(scl->port) & scl->pin) != 0U),
               (unsigned)((GPIO_ISTAT(sda->port) & sda->pin) != 0U));
@@ -292,7 +301,7 @@ static void __i2c_gpio_config(TUYA_I2C_NUM_E port)
     }
 
     gpio_mode_set(scl->port, GPIO_MODE_INPUT, GPIO_PUPD_PULLUP, scl->pin);
-    PR_NOTICE("i2c%u post-recovery bus scl=%u sda=%u",
+    PR_DEBUG("i2c%u post-recovery bus scl=%u sda=%u",
               (unsigned)port,
               (unsigned)((GPIO_ISTAT(scl->port) & scl->pin) != 0U),
               (unsigned)((GPIO_ISTAT(sda->port) & sda->pin) != 0U));
@@ -304,6 +313,7 @@ static void __i2c_gpio_config(TUYA_I2C_NUM_E port)
 OPERATE_RET tkl_i2c_init(TUYA_I2C_NUM_E port, const TUYA_IIC_BASE_CFG_T *cfg)
 {
     uint32_t periph;
+    OPERATE_RET rt;
 
     if (port >= TUYA_I2C_NUM_MAX || cfg == NULL ||
         cfg->role != TUYA_IIC_MODE_MASTER ||
@@ -321,7 +331,28 @@ OPERATE_RET tkl_i2c_init(TUYA_I2C_NUM_E port, const TUYA_IIC_BASE_CFG_T *cfg)
         return OPRT_NOT_SUPPORTED;
     }
 
+    if (s_i2c[port].lock == NULL) {
+        rt = tal_mutex_create_init(&s_i2c[port].lock);
+        if (rt != OPRT_OK) return rt;
+    }
+
+    rt = tal_mutex_lock(s_i2c[port].lock);
+    if (rt != OPRT_OK) return rt;
+
+    /* A controller has one timing configuration shared by every attached
+     * device. Refuse a second client that requests a different bus speed
+     * instead of silently running it at the first client's rate. */
     if (s_i2c[port].initialized) {
+        if (s_i2c[port].speed != cfg->speed) {
+            tal_mutex_unlock(s_i2c[port].lock);
+            return OPRT_NOT_SUPPORTED;
+        }
+        if (s_i2c[port].users == UINT32_MAX) {
+            tal_mutex_unlock(s_i2c[port].lock);
+            return OPRT_COM_ERROR;
+        }
+        ++s_i2c[port].users;
+        tal_mutex_unlock(s_i2c[port].lock);
         return OPRT_OK;
     }
 
@@ -332,32 +363,114 @@ OPERATE_RET tkl_i2c_init(TUYA_I2C_NUM_E port, const TUYA_IIC_BASE_CFG_T *cfg)
     __i2c_configure_peripheral(port);
     if (__i2c_wait_idle(periph) != OPRT_OK) {
         i2c_disable(periph);
+        tal_mutex_unlock(s_i2c[port].lock);
         return OPRT_TIMEOUT;
     }
 
     s_i2c[port].initialized = 1U;
+    s_i2c[port].users = 1U;
     s_i2c[port].pending = 0U;
+    s_i2c[port].consecutive_timeouts = 0U;
     s_i2c[port].transfer_count = 0U;
+    tal_mutex_unlock(s_i2c[port].lock);
 
     return OPRT_OK;
+}
+
+/* Keep one recursive acquisition across a repeated START. A caller that
+ * requests xfer_pending must finish the transaction from the same task. */
+static OPERATE_RET __i2c_lock_bus(TUYA_I2C_NUM_E port)
+{
+    if (port >= TUYA_I2C_NUM_MAX || s_i2c[port].lock == NULL) {
+        return OPRT_INVALID_PARM;
+    }
+
+    OPERATE_RET rt = tal_mutex_lock(s_i2c[port].lock);
+    if (rt == OPRT_OK && !s_i2c[port].initialized) {
+        tal_mutex_unlock(s_i2c[port].lock);
+        rt = OPRT_INVALID_PARM;
+    }
+    return rt;
+}
+
+static void __i2c_unlock_bus(TUYA_I2C_NUM_E port, bool continuing, OPERATE_RET result)
+{
+    if (result == OPRT_COM_ERROR || result == OPRT_TIMEOUT ||
+        (result != OPRT_OK && continuing)) {
+        uint32_t periph = s_i2c[port].periph;
+        uint32_t status = I2C_STAT(periph);
+
+        if (result == OPRT_TIMEOUT) {
+            if (s_i2c[port].consecutive_timeouts < UINT8_MAX) {
+                ++s_i2c[port].consecutive_timeouts;
+            }
+        } else {
+            s_i2c[port].consecutive_timeouts = 0U;
+        }
+
+        if ((status & I2C_FLAG_I2CBSY) && !(status & I2C_FLAG_LOSTARB)) {
+            i2c_stop_on_bus(periph);
+            (void)__i2c_wait_idle(periph);
+        }
+
+        status = I2C_STAT(periph);
+        const I2C_PIN_T *sda = &s_i2c_pins[port].sda;
+        bool sda_low = (GPIO_ISTAT(sda->port) & sda->pin) == 0U;
+        bool controller_error = (status &
+            (I2C_FLAG_NACK | I2C_FLAG_BERR | I2C_FLAG_LOSTARB |
+             I2C_FLAG_OUERR | I2C_FLAG_TIMEOUT)) != 0U;
+        bool bus_stuck = (status & I2C_FLAG_I2CBSY) != 0U;
+        bool retry_exhausted = result == OPRT_TIMEOUT &&
+            s_i2c[port].consecutive_timeouts >= GD32H77X_I2C_RECOVERY_RETRIES;
+
+        if (controller_error || sda_low || bus_stuck || retry_exhausted) {
+            i2c_disable(periph);
+            if (sda_low || bus_stuck) {
+                __i2c_gpio_config(port);
+            }
+            __i2c_configure_peripheral(port);
+        } else {
+            __i2c_clear_errors(periph);
+        }
+        s_i2c[port].pending = 0U;
+    } else if (result == OPRT_OK) {
+        s_i2c[port].consecutive_timeouts = 0U;
+    }
+    if (continuing) tal_mutex_unlock(s_i2c[port].lock);
+    if (!s_i2c[port].pending) tal_mutex_unlock(s_i2c[port].lock);
 }
 
 OPERATE_RET tkl_i2c_deinit(TUYA_I2C_NUM_E port)
 {
+    OPERATE_RET rt;
+
     if (port >= TUYA_I2C_NUM_MAX) {
         return OPRT_INVALID_PARM;
     }
 
-    if (s_i2c[port].initialized) {
+    if (s_i2c[port].lock == NULL) return OPRT_OK;
+
+    rt = tal_mutex_lock(s_i2c[port].lock);
+    if (rt != OPRT_OK) return rt;
+
+    if (s_i2c[port].users == 0U || !s_i2c[port].initialized) {
+        tal_mutex_unlock(s_i2c[port].lock);
+        return OPRT_OK;
+    }
+
+    --s_i2c[port].users;
+    if (s_i2c[port].users == 0U) {
         i2c_disable(s_i2c[port].periph);
         s_i2c[port].initialized = 0U;
         s_i2c[port].pending = 0U;
+        s_i2c[port].consecutive_timeouts = 0U;
     }
+    tal_mutex_unlock(s_i2c[port].lock);
 
     return OPRT_OK;
 }
 
-OPERATE_RET tkl_i2c_master_send(TUYA_I2C_NUM_E port, uint16_t dev_addr,
+static OPERATE_RET __i2c_master_send(TUYA_I2C_NUM_E port, uint16_t dev_addr,
                                 const void *data, uint32_t size,
                                 BOOL_T xfer_pending)
 {
@@ -365,8 +478,7 @@ OPERATE_RET tkl_i2c_master_send(TUYA_I2C_NUM_E port, uint16_t dev_addr,
     uint32_t periph;
     OPERATE_RET rt;
 
-    if (port >= TUYA_I2C_NUM_MAX || !s_i2c[port].initialized ||
-        data == NULL || size == 0U || size > 255U) {
+    if (data == NULL || size == 0U || size > 255U) {
         return OPRT_INVALID_PARM;
     }
 
@@ -374,10 +486,7 @@ OPERATE_RET tkl_i2c_master_send(TUYA_I2C_NUM_E port, uint16_t dev_addr,
 
     if (!s_i2c[port].pending) {
         rt = __i2c_wait_idle(periph);
-        if (rt != OPRT_OK) {
-            __i2c_configure_peripheral(port);
-            return rt;
-        }
+        if (rt != OPRT_OK) return rt;
     }
 
     __i2c_clear_errors(periph);
@@ -393,40 +502,22 @@ OPERATE_RET tkl_i2c_master_send(TUYA_I2C_NUM_E port, uint16_t dev_addr,
     }
 
     i2c_start_on_bus(periph);
-    i2c_data_transmit(periph, bytes[0]);
-
-    for (uint32_t i = 1U; i < size; ++i) {
+    for (uint32_t i = 0U; i < size; ++i) {
         rt = __i2c_wait_flag(periph, I2C_FLAG_TI);
-        if (rt != OPRT_OK) {
-            __i2c_clear_errors(periph);
-            __i2c_configure_peripheral(port);
-            s_i2c[port].pending = 0U;
-            return rt;
-        }
+        if (rt != OPRT_OK) return rt;
         i2c_data_transmit(periph, bytes[i]);
-    }
-
-    rt = __i2c_wait_flag(periph, I2C_FLAG_TI);
-    if (rt != OPRT_OK) {
-        __i2c_clear_errors(periph);
-        __i2c_configure_peripheral(port);
-        s_i2c[port].pending = 0U;
-        return rt;
     }
 
     rt = __i2c_finish(periph, xfer_pending);
     if (rt == OPRT_OK) {
         s_i2c[port].pending = xfer_pending ? 1U : 0U;
         s_i2c[port].transfer_count = size;
-    } else {
-        __i2c_configure_peripheral(port);
-        s_i2c[port].pending = 0U;
     }
 
     return rt;
 }
 
-OPERATE_RET tkl_i2c_master_receive(TUYA_I2C_NUM_E port, uint16_t dev_addr,
+static OPERATE_RET __i2c_master_receive(TUYA_I2C_NUM_E port, uint16_t dev_addr,
                                    void *data, uint32_t size,
                                    BOOL_T xfer_pending)
 {
@@ -434,8 +525,7 @@ OPERATE_RET tkl_i2c_master_receive(TUYA_I2C_NUM_E port, uint16_t dev_addr,
     uint32_t periph;
     OPERATE_RET rt;
 
-    if (port >= TUYA_I2C_NUM_MAX || !s_i2c[port].initialized ||
-        data == NULL || size == 0U || size > 255U) {
+    if (data == NULL || size == 0U || size > 255U) {
         return OPRT_INVALID_PARM;
     }
 
@@ -443,10 +533,7 @@ OPERATE_RET tkl_i2c_master_receive(TUYA_I2C_NUM_E port, uint16_t dev_addr,
 
     if (!s_i2c[port].pending) {
         rt = __i2c_wait_idle(periph);
-        if (rt != OPRT_OK) {
-            __i2c_configure_peripheral(port);
-            return rt;
-        }
+        if (rt != OPRT_OK) return rt;
     }
 
     __i2c_clear_errors(periph);
@@ -466,12 +553,7 @@ OPERATE_RET tkl_i2c_master_receive(TUYA_I2C_NUM_E port, uint16_t dev_addr,
 
     for (uint32_t i = 0U; i < size; ++i) {
         rt = __i2c_wait_flag(periph, I2C_FLAG_RBNE);
-        if (rt != OPRT_OK) {
-            __i2c_clear_errors(periph);
-            __i2c_configure_peripheral(port);
-            s_i2c[port].pending = 0U;
-            return rt;
-        }
+        if (rt != OPRT_OK) return rt;
         bytes[i] = (uint8_t)i2c_data_receive(periph);
     }
 
@@ -479,11 +561,46 @@ OPERATE_RET tkl_i2c_master_receive(TUYA_I2C_NUM_E port, uint16_t dev_addr,
     if (rt == OPRT_OK) {
         s_i2c[port].pending = xfer_pending ? 1U : 0U;
         s_i2c[port].transfer_count = size;
-    } else {
-        __i2c_configure_peripheral(port);
-        s_i2c[port].pending = 0U;
     }
 
+    return rt;
+}
+
+OPERATE_RET tkl_i2c_master_send(TUYA_I2C_NUM_E port, uint16_t dev_addr,
+                                const void *data, uint32_t size, BOOL_T xfer_pending)
+{
+    uint32_t start_ms = (uint32_t)tkl_system_get_millisecond();
+    OPERATE_RET rt = __i2c_lock_bus(port);
+    if (rt != OPRT_OK) return rt;
+
+    bool continuing = s_i2c[port].pending != 0U;
+    rt = __i2c_master_send(port, dev_addr, data, size, xfer_pending);
+    uint32_t elapsed_ms = (uint32_t)tkl_system_get_millisecond() - start_ms;
+    if (elapsed_ms >= GD32H77X_I2C_SLOW_MS) {
+        PR_DEBUG("i2c%u send slow addr=0x%02X len=%u elapsed=%lums status=%d",
+                 (unsigned)port, (unsigned)dev_addr, (unsigned)size,
+                 (unsigned long)elapsed_ms, (int)rt);
+    }
+    __i2c_unlock_bus(port, continuing, rt);
+    return rt;
+}
+
+OPERATE_RET tkl_i2c_master_receive(TUYA_I2C_NUM_E port, uint16_t dev_addr,
+                                   void *data, uint32_t size, BOOL_T xfer_pending)
+{
+    uint32_t start_ms = (uint32_t)tkl_system_get_millisecond();
+    OPERATE_RET rt = __i2c_lock_bus(port);
+    if (rt != OPRT_OK) return rt;
+
+    bool continuing = s_i2c[port].pending != 0U;
+    rt = __i2c_master_receive(port, dev_addr, data, size, xfer_pending);
+    uint32_t elapsed_ms = (uint32_t)tkl_system_get_millisecond() - start_ms;
+    if (elapsed_ms >= GD32H77X_I2C_SLOW_MS) {
+        PR_DEBUG("i2c%u receive slow addr=0x%02X len=%u elapsed=%lums status=%d",
+                 (unsigned)port, (unsigned)dev_addr, (unsigned)size,
+                 (unsigned long)elapsed_ms, (int)rt);
+    }
+    __i2c_unlock_bus(port, continuing, rt);
     return rt;
 }
 
@@ -549,16 +666,16 @@ OPERATE_RET tkl_i2c_get_status(TUYA_I2C_NUM_E port, TUYA_IIC_STATUS_T *status)
 
 OPERATE_RET tkl_i2c_reset(TUYA_I2C_NUM_E port)
 {
-    if (port >= TUYA_I2C_NUM_MAX || !s_i2c[port].initialized) {
-        return OPRT_INVALID_PARM;
-    }
+    OPERATE_RET rt = __i2c_lock_bus(port);
+    if (rt != OPRT_OK) return rt;
+    bool continuing = s_i2c[port].pending != 0U;
 
     i2c_disable(s_i2c[port].periph);
     __i2c_gpio_config(port);
     __i2c_configure_peripheral(port);
     s_i2c[port].pending = 0U;
     s_i2c[port].transfer_count = 0U;
-
+    __i2c_unlock_bus(port, continuing, OPRT_OK);
     return OPRT_OK;
 }
 
@@ -578,3 +695,5 @@ OPERATE_RET tkl_i2c_ioctl(TUYA_I2C_NUM_E port, uint32_t cmd, void *args)
     (void)args;
     return OPRT_NOT_SUPPORTED;
 }
+
+#endif /* ENABLE_I2C */

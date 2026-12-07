@@ -16,6 +16,8 @@
 #include "gd32h77x_78x.h"
 #include "gd32h77x_78x_spi.h"
 #include "gd32h77x_dma.h"
+#include "FreeRTOS.h"
+#include "semphr.h"
 #include "tkl_system.h"
 #include "tuya_error_code.h"
 
@@ -372,6 +374,49 @@ static OPERATE_RET __qspi_dma_config_channel(gd32h77x_dma_handle_t *handle,
     return __qspi_dma_status(gd32h77x_dma_single_config(handle, &cfg));
 }
 
+typedef struct {
+    SemaphoreHandle_t done;
+    volatile bool failed;
+} QSPI_DMA_COMPLETION_T;
+
+static void __qspi_dma_complete(gd32h77x_dma_handle_t *handle,
+                                GD32H77X_DMA_EVENT_E event, void *arg)
+{
+    (void)handle;
+    QSPI_DMA_COMPLETION_T *completion = arg;
+    if (event != GD32H77X_DMA_EVENT_COMPLETE) completion->failed = true;
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(completion->done, &woken);
+    portYIELD_FROM_ISR(woken);
+}
+
+static OPERATE_RET __qspi_dma_transfer(const QSPI_HW_T *hw, gd32h77x_dma_handle_t *tx,
+                                       gd32h77x_dma_handle_t *rx, QSPI_DMA_COMPLETION_T *completion)
+{
+    OPERATE_RET rt = __qspi_dma_status(gd32h77x_dma_start(rx, true));
+    if (rt == OPRT_OK) rt = __qspi_dma_status(gd32h77x_dma_start(tx, true));
+    if (rt == OPRT_OK) {
+        __qspi_start_session(hw);
+        /* Consume both completions. TX can finish before the last RX word. */
+        for (unsigned i = 0U; i < 2U; ++i) {
+            if (xSemaphoreTake(completion->done, pdMS_TO_TICKS(QSPI_DMA_TIMEOUT_MS)) != pdTRUE) {
+                rt = OPRT_TIMEOUT;
+                break;
+            }
+            if (completion->failed) {
+                rt = OPRT_COM_ERROR;
+                break;
+            }
+        }
+    }
+    if (rt != OPRT_OK) {
+        gd32h77x_dma_stop(tx);
+        gd32h77x_dma_stop(rx);
+    }
+    OPERATE_RET stop_rt = __qspi_end_session(hw);
+    return rt == OPRT_OK ? stop_rt : rt;
+}
+
 static OPERATE_RET __qspi_dma_write_chunk(const QSPI_HW_T *hw,
                                           const uint8_t *data, uint32_t size,
                                           TUYA_QSPI_WIRE_MODE_E lines)
@@ -383,7 +428,6 @@ static OPERATE_RET __qspi_dma_write_chunk(const QSPI_HW_T *hw,
     uint32_t frames = lines == TUYA_QSPI_4WIRE ? size / 4U : size;
     /* Quad write mode still produces receive packets. Keep RX DMA active so
      * RxFIFO cannot overrun and prevent end-of-transfer completion. */
-    bool need_rx_dummy = true;
     OPERATE_RET rt;
 
     if ((lines == TUYA_QSPI_4WIRE &&
@@ -392,25 +436,21 @@ static OPERATE_RET __qspi_dma_write_chunk(const QSPI_HW_T *hw,
         return OPRT_NOT_SUPPORTED;
     }
 
+    QSPI_DMA_COMPLETION_T completion = {.done = xSemaphoreCreateCounting(2U, 0U)};
+    if (completion.done == NULL) return OPRT_MALLOC_FAILED;
+
     rt = __qspi_dma_status(gd32h77x_dma_claim(&tx, DMA_REQUEST_SPI3_TX,
-                                               NULL, NULL));
-    if (rt != OPRT_OK) {
-        return rt;
-    }
-    if (need_rx_dummy) {
-        rt = __qspi_dma_status(gd32h77x_dma_claim(&rx, DMA_REQUEST_SPI3_RX,
-                                                   NULL, NULL));
-        if (rt != OPRT_OK) {
-            gd32h77x_dma_release(&tx);
-            return rt;
-        }
-    }
+                                             __qspi_dma_complete, &completion));
+    if (rt != OPRT_OK) goto exit;
+    rt = __qspi_dma_status(gd32h77x_dma_claim(&rx, DMA_REQUEST_SPI3_RX,
+                                             __qspi_dma_complete, &completion));
+    if (rt != OPRT_OK) goto exit;
 
     __qspi_dma_cache_prepare(data, size, NULL, 0U);
     rt = __qspi_dma_config_channel(&tx, (uint32_t)&SPI_TDATA(hw->periph),
                                    (uint32_t)(uintptr_t)data, true, width,
                                    DMA_MEMORY_TO_PERIPH, frames);
-    if (rt == OPRT_OK && need_rx_dummy) {
+    if (rt == OPRT_OK) {
         rt = __qspi_dma_config_channel(&rx, (uint32_t)&SPI_RDATA(hw->periph),
                                        (uint32_t)(uintptr_t)&s_qspi_dma_dummy,
                                        false, width, DMA_PERIPH_TO_MEMORY,
@@ -420,27 +460,12 @@ static OPERATE_RET __qspi_dma_write_chunk(const QSPI_HW_T *hw,
         goto exit;
     }
 
-    rt = __qspi_prepare_session(hw, lines, false, size, true, need_rx_dummy);
-    if (rt != OPRT_OK) {
-        goto exit;
-    }
-    if (need_rx_dummy) {
-        (void)gd32h77x_dma_start(&rx, false);
-    }
-    (void)gd32h77x_dma_start(&tx, false);
-    __qspi_start_session(hw);
-
-    rt = __qspi_dma_status(gd32h77x_dma_wait(&tx, QSPI_DMA_TIMEOUT_MS));
-    if (rt == OPRT_OK && need_rx_dummy) {
-        rt = __qspi_dma_status(gd32h77x_dma_wait(&rx, QSPI_DMA_TIMEOUT_MS));
-    }
-    OPERATE_RET stop_rt = __qspi_end_session(hw);
-    if (rt == OPRT_OK) {
-        rt = stop_rt;
-    }
+    rt = __qspi_prepare_session(hw, lines, false, size, true, true);
+    if (rt == OPRT_OK) rt = __qspi_dma_transfer(hw, &tx, &rx, &completion);
 exit:
     gd32h77x_dma_release(&tx);
     gd32h77x_dma_release(&rx);
+    vSemaphoreDelete(completion.done);
     return rt;
 }
 
@@ -461,17 +486,15 @@ static OPERATE_RET __qspi_dma_read_chunk(const QSPI_HW_T *hw,
         return OPRT_NOT_SUPPORTED;
     }
 
+    QSPI_DMA_COMPLETION_T completion = {.done = xSemaphoreCreateCounting(2U, 0U)};
+    if (completion.done == NULL) return OPRT_MALLOC_FAILED;
+
     rt = __qspi_dma_status(gd32h77x_dma_claim(&tx, DMA_REQUEST_SPI3_TX,
-                                               NULL, NULL));
-    if (rt != OPRT_OK) {
-        return rt;
-    }
+                                             __qspi_dma_complete, &completion));
+    if (rt != OPRT_OK) goto exit;
     rt = __qspi_dma_status(gd32h77x_dma_claim(&rx, DMA_REQUEST_SPI3_RX,
-                                               NULL, NULL));
-    if (rt != OPRT_OK) {
-        gd32h77x_dma_release(&tx);
-        return rt;
-    }
+                                             __qspi_dma_complete, &completion));
+    if (rt != OPRT_OK) goto exit;
 
     __qspi_dma_cache_prepare(NULL, 0U, data, size);
     rt = __qspi_dma_config_channel(&tx, (uint32_t)&SPI_TDATA(hw->periph),
@@ -488,21 +511,7 @@ static OPERATE_RET __qspi_dma_read_chunk(const QSPI_HW_T *hw,
     }
 
     rt = __qspi_prepare_session(hw, lines, true, size, true, true);
-    if (rt != OPRT_OK) {
-        goto exit;
-    }
-    (void)gd32h77x_dma_start(&rx, false);
-    (void)gd32h77x_dma_start(&tx, false);
-    __qspi_start_session(hw);
-
-    rt = __qspi_dma_status(gd32h77x_dma_wait(&tx, QSPI_DMA_TIMEOUT_MS));
-    if (rt == OPRT_OK) {
-        rt = __qspi_dma_status(gd32h77x_dma_wait(&rx, QSPI_DMA_TIMEOUT_MS));
-    }
-    OPERATE_RET stop_rt = __qspi_end_session(hw);
-    if (rt == OPRT_OK) {
-        rt = stop_rt;
-    }
+    if (rt == OPRT_OK) rt = __qspi_dma_transfer(hw, &tx, &rx, &completion);
     if (rt == OPRT_OK) {
         __qspi_dma_cache_invalidate(data, size);
     }
@@ -510,6 +519,7 @@ static OPERATE_RET __qspi_dma_read_chunk(const QSPI_HW_T *hw,
 exit:
     gd32h77x_dma_release(&tx);
     gd32h77x_dma_release(&rx);
+    vSemaphoreDelete(completion.done);
     return rt;
 }
 

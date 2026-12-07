@@ -23,6 +23,8 @@
 #define RX_RING_SIZE 8192U
 #define RX_DYNAMIC_LIMIT 12288U
 #define STREAM_RX_FETCH_SIZE 4096U
+#define STREAM_RX_FETCH_RETRY_COUNT 2U
+#define STREAM_RX_FETCH_RETRY_DELAY_MS 10U
 #define STREAM_TX_CHUNK_SIZE 4096U
 #define SEND_FAIL_RETRY_COUNT 4U
 #define UDP_QUEUE_DEPTH 2U
@@ -720,6 +722,11 @@ at_status_t at_socket_init(void)
     at_capabilities_t caps = {0};
     if (status == AT_STATUS_OK) status = at_device_get_capabilities(&caps);
     if (status != AT_STATUS_OK) AT_LOG("capability read failed status=%ld", (long)status);
+    if (status == AT_STATUS_OK) {
+        AT_SUMMARY("AT capabilities version=%u clients=%u servers=%u max_send=%u udp_send_id=%u",
+                   (unsigned)caps.version, (unsigned)caps.max_clients, (unsigned)caps.max_servers,
+                   (unsigned)caps.max_send, (unsigned)caps.udp_send_id);
+    }
     /* The stock AT AT fallback supports outbound client sockets but no
      * extended listener service, so max_servers is legitimately zero. */
     if (status == AT_STATUS_OK && (caps.version > 3U || caps.max_clients == 0U || caps.max_send == 0U ||
@@ -2324,10 +2331,14 @@ int at_socket_recv(int fd, void *buf, uint32_t len)
     if (slot.type == AT_SOCKET_TYPE_DATAGRAM) return at_socket_recvfrom(fd, buf, len, NULL, NULL);
     if (slot.state == SLOT_LISTENER) return fail_with(AT_SOCKET_ERRNO_INVALID);
     uint32_t start = at_socket_now_ms();
+    uint32_t fetch_errors = 0U;
+    bool retry_fetch = false;
     for (;;) {
         bool fetch = false;
         int fetch_raw = -1;
         uint32_t fetch_length = 0U;
+        uint32_t fetch_generation = 0U;
+        uint32_t fetch_ready_events = 0U;
         if (!state_lock()) return fail_with(AT_SOCKET_ERRNO_BUSY);
         socket_slot_t *current = &s_slots[idx];
         if (current->rx.size) {
@@ -2344,11 +2355,15 @@ int at_socket_recv(int fd, void *buf, uint32_t len)
             log_rx_preview(fd, buf, take);
             return (int)take;
         }
-        if (current->state == SLOT_CONNECTED && current->rx_ready && !current->rx_fetching) {
+        if (current->state == SLOT_CONNECTED && (current->rx_ready || retry_fetch) &&
+            (retry_fetch || !current->rx_fetching)) {
             current->rx_ready = false;
             current->rx_fetching = true;
             fetch = true;
+            retry_fetch = false;
             fetch_raw = current->lwip_fd;
+            fetch_generation = current->generation;
+            fetch_ready_events = current->rx_ready_events;
             /* TLS first asks for a 5-byte record header. Pull a full bounded
              * chunk so that header and body reads share one VW553 round trip. */
             fetch_length = STREAM_RX_FETCH_SIZE;
@@ -2359,20 +2374,23 @@ int at_socket_recv(int fd, void *buf, uint32_t len)
             char command[48];
             const int command_length = snprintf(command, sizeof(command), AT_WIRE_RECVDATA_FMT,
                                                 fetch_raw, (unsigned)fetch_length);
+            char reply[64] = {0};
+            size_t reply_length = 0U;
             uint32_t watermark = 0U;
             at_status_t status = AT_STATUS_IO_ERROR;
             if (command_length > 0 && (size_t)command_length < sizeof(command)) {
-                status = run_at_with_timeout(command, NULL, 0U, false, NULL, 0U, NULL,
-                                             &watermark, RPC_TIMEOUT_MS);
+                status = run_at_with_timeout(command, NULL, 0U, false, reply, sizeof(reply),
+                                             &reply_length, &watermark, RPC_TIMEOUT_MS);
             }
             if (status == AT_STATUS_OK && watermark) {
                 status = at_device_wait_events(watermark, RPC_TIMEOUT_MS);
             }
+            bool transport_poisoned = at_session_is_poisoned();
             if (!state_lock()) return fail_with(AT_SOCKET_ERRNO_BUSY);
             current = &s_slots[idx];
-            current->rx_fetching = false;
             bool first_fetch = false;
             if (status == AT_STATUS_OK) {
+                current->rx_fetching = false;
                 ++current->rx_fetches;
                 first_fetch = current->rx_fetches == 1U;
             }
@@ -2380,7 +2398,24 @@ int at_socket_recv(int fd, void *buf, uint32_t len)
                 /* The module clears its own ready latch while servicing the
                  * request. The next select pass will notify us again if the
                  * TCP receive queue is still non-empty. */
-                current->rx_ready = false;
+                if (current->rx_ready_events == fetch_ready_events) current->rx_ready = false;
+            }
+            uint32_t ready_events = current->rx_ready_events;
+            size_t buffered = current->rx.size;
+            slot_state_t fetch_state = current->state;
+            uint32_t current_generation = current->generation;
+            bool retry = status == AT_STATUS_IO_ERROR && !transport_poisoned &&
+                         fetch_state == SLOT_CONNECTED &&
+                         current_generation == fetch_generation &&
+                         fetch_errors < STREAM_RX_FETCH_RETRY_COUNT;
+            uint32_t retry_delay_ms = 0U;
+            if (retry) {
+                ++fetch_errors;
+                retry_delay_ms = STREAM_RX_FETCH_RETRY_DELAY_MS << (fetch_errors - 1U);
+                current->rx_fetching = true;
+                retry_fetch = true;
+            } else if (status != AT_STATUS_OK) {
+                current->rx_fetching = false;
             }
             state_unlock();
             if (status == AT_STATUS_OK) {
@@ -2392,8 +2427,33 @@ int at_socket_recv(int fd, void *buf, uint32_t len)
                           (unsigned)fetch_length);
                 continue;
             }
-            AT_LOG("socket recv fetch failed fd=%d raw=%d request=%u status=%ld", fd, fetch_raw,
-                      (unsigned)fetch_length, (long)status);
+            if (retry) {
+                AT_SUMMARY("socket recv fetch transient fd=%d raw=%d gen=%lu request=%u "
+                           "status=%ld reply=%.*s ready_events=%lu buffered=%lu retry=%u/%u delay=%lums",
+                           fd, fetch_raw, (unsigned long)fetch_generation, (unsigned)fetch_length,
+                           (long)status, (int)reply_length, reply, (unsigned long)ready_events,
+                           (unsigned long)buffered, (unsigned)fetch_errors,
+                           (unsigned)STREAM_RX_FETCH_RETRY_COUNT, (unsigned long)retry_delay_ms);
+                at_socket_sleep(retry_delay_ms);
+                continue;
+            }
+            AT_SUMMARY("socket recv fetch failed fd=%d raw=%d gen=%lu request=%u status=%ld "
+                       "reply=%.*s ready_events=%lu buffered=%lu retries=%u state=%d gen_now=%lu poisoned=%d",
+                       fd, fetch_raw, (unsigned long)fetch_generation, (unsigned)fetch_length,
+                       (long)status, (int)reply_length, reply, (unsigned long)ready_events,
+                       (unsigned long)buffered, (unsigned)fetch_errors, (int)fetch_state,
+                       (unsigned long)current_generation, transport_poisoned ? 1 : 0);
+            /* A close event can arrive while CIPRECVDATA is in flight. In that
+             * case the module's ERROR is expected, but the old socket is gone.
+             * Surface EOF/reset immediately so TLS reconnects instead of
+             * treating the stale receive as temporary backpressure. */
+            if (current_generation != fetch_generation) {
+                return fail_with(AT_SOCKET_ERRNO_CONNECTION_RESET);
+            }
+            if (fetch_state == SLOT_EOF) return 0;
+            if (fetch_state != SLOT_CONNECTED || transport_poisoned) {
+                return fail_with(AT_SOCKET_ERRNO_CONNECTION_RESET);
+            }
             if (nonblock) return fail_with(AT_SOCKET_ERRNO_AGAIN);
             (void)xSemaphoreTake(s_ready, pdMS_TO_TICKS(10U));
             continue;

@@ -966,9 +966,32 @@ static void *__tkl_psram_memset(void *dst, int value, size_t size)
     return result;
 }
 
-static uint8_t __tkl_psram_read_byte(const uint8_t *address, bool psram)
+static bool __tkl_psram_read_bytes(void *destination, const uint8_t *source,
+                                   bool psram, size_t size)
 {
-    return psram ? *(volatile const uint8_t *)address : *address;
+    if (!psram) {
+        memcpy(destination, source, size);
+        return true;
+    }
+
+    /* Read whole words from the mapped bus, then select bytes in SRAM. */
+    uint8_t *out = destination;
+    while (size != 0U) {
+        size_t offset = (uintptr_t)source & (sizeof(uint32_t) - 1U);
+        uint32_t word;
+        if (!__tkl_psram_load_word(source - offset, &word)) {
+            return false;
+        }
+        size_t count = sizeof(word) - offset;
+        if (count > size) {
+            count = size;
+        }
+        memcpy(out, (const uint8_t *)&word + offset, count);
+        source += count;
+        out += count;
+        size -= count;
+    }
+    return true;
 }
 
 static bool __tkl_psram_write_byte(uint8_t *address, bool psram, uint8_t value)
@@ -1013,8 +1036,9 @@ void *gd32h77x_psram_memcpy(void *dst, const void *src, size_t size)
 
     while (remaining != 0U &&
            (((uintptr_t)out & (sizeof(uint32_t) - 1U)) != 0U)) {
-        if (!__tkl_psram_write_byte(out, dst_psram,
-                                    __tkl_psram_read_byte(in, src_psram))) {
+        uint8_t byte;
+        if (!__tkl_psram_read_bytes(&byte, in, src_psram, 1U) ||
+            !__tkl_psram_write_byte(out, dst_psram, byte)) {
             return NULL;
         }
         ++out;
@@ -1027,13 +1051,8 @@ void *gd32h77x_psram_memcpy(void *dst, const void *src, size_t size)
         if (src_psram &&
             (((uintptr_t)in & (sizeof(uint32_t) - 1U)) == 0U)) {
             word = *(volatile const uint32_t *)in;
-        } else if (src_psram) {
-            uint8_t *bytes = (uint8_t *)&word;
-            for (uint32_t index = 0U; index < sizeof(word); ++index) {
-                bytes[index] = __tkl_psram_read_byte(in + index, true);
-            }
-        } else {
-            memcpy(&word, in, sizeof(word));
+        } else if (!__tkl_psram_read_bytes(&word, in, src_psram, sizeof(word))) {
+            return NULL;
         }
         if (dst_psram) {
             *(volatile uint32_t *)out = word;
@@ -1046,8 +1065,9 @@ void *gd32h77x_psram_memcpy(void *dst, const void *src, size_t size)
     }
 
     while (remaining != 0U) {
-        if (!__tkl_psram_write_byte(out, dst_psram,
-                                    __tkl_psram_read_byte(in, src_psram))) {
+        uint8_t byte;
+        if (!__tkl_psram_read_bytes(&byte, in, src_psram, 1U) ||
+            !__tkl_psram_write_byte(out, dst_psram, byte)) {
             return NULL;
         }
         ++out;

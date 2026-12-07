@@ -68,6 +68,7 @@ typedef struct {
     volatile bool started;
     volatile bool busy;
     volatile bool exit_requested;
+    volatile bool task_exited;
     bool mclk_enabled;
     uint32_t frame_bytes;
     uint32_t frame_words;
@@ -412,12 +413,15 @@ static void __dvp_capture_task(void *arg)
     (void)arg;
 
     while (!s_dvp.exit_requested) {
-        if (!s_dvp.started) {
+        TAL_ENTER_CRITICAL();
+        bool started = s_dvp.started && !s_dvp.exit_requested;
+        s_dvp.busy = started;
+        TAL_EXIT_CRITICAL();
+        if (!started) {
             tal_system_sleep(2U);
             continue;
         }
 
-        s_dvp.busy = true;
         if (s_dvp.frame == NULL && s_dvp.cfg.inter_cfg.assign_cb != NULL) {
             s_dvp.frame = s_dvp.cfg.inter_cfg.assign_cb(
                 TUYA_FRAME_FMT_YUV422, s_dvp.cfg.inter_cfg.cb_param);
@@ -442,6 +446,9 @@ static void __dvp_capture_task(void *arg)
             frame->height = s_dvp.cfg.height;
             frame->data_len = s_dvp.frame_bytes;
             frame->total_frame_len = s_dvp.frame_bytes;
+            if (s_dvp.frame_id == 1U) {
+                PR_NOTICE("DVP first frame captured in %ums", (unsigned)s_dvp.last_capture_ms);
+            }
             if (s_dvp.cfg.inter_cfg.post_cb != NULL) {
                 OPERATE_RET rt = s_dvp.cfg.inter_cfg.post_cb(
                     frame, s_dvp.cfg.inter_cfg.cb_param);
@@ -455,6 +462,15 @@ static void __dvp_capture_task(void *arg)
         }
         s_dvp.busy = false;
     }
+
+    if (s_dvp.frame != NULL) {
+        /* Return the borrowed buffer even when capture was interrupted. */
+        s_dvp.frame->is_frame_complete = 0U;
+        s_dvp.frame->data_len = 0U;
+        s_dvp.cfg.inter_cfg.post_cb(s_dvp.frame, s_dvp.cfg.inter_cfg.cb_param);
+        s_dvp.frame = NULL;
+    }
+    s_dvp.task_exited = true;
 }
 
 static OPERATE_RET __dvp_config_validate(const TUYA_DVP_CFG_T *cfg)
@@ -470,7 +486,7 @@ static OPERATE_RET __dvp_config_validate(const TUYA_DVP_CFG_T *cfg)
     }
 
     frame_bytes = (uint64_t)cfg->width * cfg->height * 2U;
-    /* TODO(CAM-001): support uninterrupted segmented DMA for large frames.
+    /* TODO(DVP-DMA-SEGMENT): support uninterrupted segmented DMA for large frames.
      * Keep the counter bound until complete-frame segment handling is validated.
      */
     if (frame_bytes == 0U || (frame_bytes % sizeof(uint32_t)) != 0U || (cfg->width & 1U) != 0U ||
@@ -543,7 +559,7 @@ OPERATE_RET tkl_dvp_deinit(void)
 
     s_dvp.started = false;
     s_dvp.exit_requested = true;
-    while (s_dvp.busy) {
+    while (!s_dvp.task_exited) {
         tal_system_sleep(1U);
     }
     __dvp_stop_hw();

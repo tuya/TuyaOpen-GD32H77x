@@ -390,11 +390,14 @@ OPERATE_RET tkl_pwm_start(TUYA_PWM_NUM_E ch_id)
         return OPRT_OK;
     }
 
+    if (timer->running == 0U) {
+        /* Load the prescaler and buffered compare before the first PWM cycle. */
+        timer_event_software_generate(channel->timer, TIMER_EVENT_SRC_UPG);
+    }
     timer_channel_output_state_config(channel->timer, channel->channel,
                                       TIMER_CCX_ENABLE);
     s_pwm_state[ch_id].running = 1U;
     if (timer->running == 0U) {
-        timer_counter_value_config(channel->timer, 0U);
         timer_enable(channel->timer);
         timer->running = 1U;
     }
@@ -514,6 +517,11 @@ OPERATE_RET tkl_pwm_info_set(TUYA_PWM_NUM_E ch_id,
     }
 
     uint32_t timer_index = s_pwm_cfg[ch_id].timer_index;
+    const TUYA_PWM_BASE_CFG_T *current = &s_pwm_state[ch_id].cfg;
+    if (current->frequency == info->frequency && current->count_mode == info->count_mode &&
+        current->polarity == info->polarity && current->cycle == info->cycle) {
+        return tkl_pwm_duty_set(ch_id, info->duty);
+    }
     OPERATE_RET rt = __pwm_configure_timer(timer_index, info->frequency,
                                            info->count_mode, true);
     if (rt != OPRT_OK) {

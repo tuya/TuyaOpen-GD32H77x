@@ -78,6 +78,9 @@ static int remote_id, remote_fd;
 static uint32_t remote_gen;
 static bool inject_early_data;
 static bool inject_on_demand_rx;
+static unsigned recvdata_calls;
+static unsigned recvdata_errors_remaining;
+static bool close_on_recvdata_error;
 static bool inject_early_udp_chunks;
 static bool inject_early_accept;
 static bool inject_early_udp_listener_dgram;
@@ -111,6 +114,7 @@ at_status_t at_device_get_capabilities(at_capabilities_t *caps)
 { caps->version = (uint8_t)cap_version; caps->udp_send_id = 6; caps->max_send = 2048; caps->max_clients = 6; caps->max_servers = 4; return AT_STATUS_OK; }
 at_status_t at_device_wait_events(uint32_t watermark, uint32_t timeout) { (void)watermark; (void)timeout; return AT_STATUS_OK; }
 void at_device_reset_and_recover(void) { ++reset_count; }
+bool at_session_is_poisoned(void) { return false; }
 
 static void reply_set(const at_request_t *request, const char *reply)
 {
@@ -219,7 +223,20 @@ at_status_t at_device_execute(const at_request_t *request, at_result_t *result)
     }
     if (!strncmp(last_command, "AT+CIPRECVDATA=", 15)) {
         int fd = -1; unsigned requested = 0U;
+        ++recvdata_calls;
         assert(sscanf(last_command, "AT+CIPRECVDATA=%d,%u", &fd, &requested) == 2);
+        if (recvdata_errors_remaining) {
+            --recvdata_errors_remaining;
+            if (close_on_recvdata_error) {
+                close_on_recvdata_error = false;
+                remote_active = false;
+                const at_device_event_t close = {.kind = AT_DEVICE_EVENT_CLOSE_V2,
+                    .value.close_v2 = {remote_id, remote_gen, remote_fd, "REMOTE_EOF"}};
+                event_handler(NULL, &close);
+            }
+            reply_set(request, "ERROR\r\n");
+            return AT_STATUS_IO_ERROR;
+        }
         assert(inject_on_demand_rx && fd == remote_fd && requested > 0U);
         static const uint8_t payload[] = "on-demand-rx";
         const at_device_event_t event = {.kind = AT_DEVICE_EVENT_DATA,
@@ -380,11 +397,28 @@ int main(void)
     read_set.bits[tcp / 8U] = (uint8_t)(1U << (tcp % 8U));
     assert(at_socket_select(tcp + 1, &read_set, NULL, NULL, 0U) == 1);
     assert(read_set.bits[tcp / 8U] & (uint8_t)(1U << (tcp % 8U)));
+    /* A stale RXREADY can race the module's receive queue. One ERROR is
+     * transient and must be retried internally without surfacing EAGAIN to a
+     * non-blocking TLS reader. */
+    assert(at_socket_set_block(tcp, false) == AT_STATUS_OK);
     inject_on_demand_rx = true;
+    recvdata_errors_remaining = 1U;
+    unsigned retry_start = now_ms;
+    unsigned recvdata_start = recvdata_calls;
     memset(received, 0, sizeof(received));
     assert(at_socket_recv(tcp, received, sizeof(received)) == 12);
     assert(!memcmp(received, "on-demand-rx", 12));
     assert(!strncmp(last_command, "AT+CIPRECVDATA=42,", 18));
+    assert(recvdata_errors_remaining == 0U && recvdata_calls == recvdata_start + 2U);
+    assert(now_ms >= retry_start + 10U);
+    /* The retry is bounded. Persistent ERROR responses return EAGAIN to a
+     * non-blocking caller instead of spinning forever in the transport. */
+    event_handler(NULL, &ready_event);
+    recvdata_errors_remaining = 3U;
+    recvdata_start = recvdata_calls;
+    assert(at_socket_recv(tcp, received, sizeof(received)) == AT_SOCKET_ERRNO_AGAIN);
+    assert(recvdata_errors_remaining == 0U && recvdata_calls == recvdata_start + 3U);
+    assert(at_socket_set_block(tcp, true) == AT_STATUS_OK);
     uint8_t large_ipd[2920]; memset(large_ipd, 0x5a, sizeof(large_ipd));
     const at_device_event_t large_event = {.kind = AT_DEVICE_EVENT_DATA,
         .value.data = {42, large_ipd, sizeof(large_ipd), true}};
@@ -709,6 +743,25 @@ int main(void)
     assert(send_count == nonblock_sends + 1U);
     assert(cipsend_busy_remaining == 0U);
     assert(at_socket_close(busy_nonblock) == AT_SOCKET_ERRNO_NONE);
+
+    /* A close event can arrive while CIPRECVDATA is in flight. The module's
+     * ERROR must surface as EOF, not as temporary backpressure. */
+    int eof_fetch = at_socket_create(AT_SOCKET_TYPE_STREAM);
+    assert(eof_fetch == (int)AT_SOCKET_FD_BASE);
+    assert(at_socket_bind(eof_fetch, UINT32_C(0xC0A80128), 0U) == AT_SOCKET_ERRNO_NONE);
+    assert(at_socket_connect(eof_fetch, UINT32_C(0xC0000209), 9000) == AT_SOCKET_ERRNO_NONE);
+    assert(at_socket_set_block(eof_fetch, false) == AT_STATUS_OK);
+    char eof_ready[32];
+    snprintf(eof_ready, sizeof(eof_ready), "+TY553XRXREADY:%d", remote_fd);
+    const at_device_event_t eof_ready_event = {.kind = AT_DEVICE_EVENT_LINE,
+        .value.line = {eof_ready, strlen(eof_ready)}};
+    event_handler(NULL, &eof_ready_event);
+    close_on_recvdata_error = true;
+    recvdata_errors_remaining = 1U;
+    memset(received, 0, sizeof(received));
+    assert(at_socket_recv(eof_fetch, received, sizeof(received)) == 0);
+    assert(!close_on_recvdata_error && recvdata_errors_remaining == 0U);
+    assert(at_socket_close(eof_fetch) == AT_SOCKET_ERRNO_NONE);
 
     /* A completed CIPSEND whose final response is lost must not poison the
      * transport or leak the logical descriptor across repeated reconnects. */

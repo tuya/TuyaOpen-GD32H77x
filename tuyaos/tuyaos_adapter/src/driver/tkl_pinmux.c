@@ -139,6 +139,7 @@ static const PIN_ROUTE_T s_routes[] = {
 
     /* PWM default groups: TIMER0/1 on AF1, TIMER2 on AF2. */
     R(8, TUYA_PWM0, 1), R(9, TUYA_PWM1, 1),
+    R(118, TUYA_PWM0, 1), /* PH6, TIMER0_CH0 */
     R(10, TUYA_PWM2, 1), R(11, TUYA_PWM3, 1),
     R(0, TUYA_PWM4, 1), R(1, TUYA_PWM5, 1),
     R(2, TUYA_PWM6, 1), R(3, TUYA_PWM7, 1),

@@ -21,6 +21,11 @@ OPERATE_RET tkl_timer_deinit(TUYA_TIMER_NUM_E timer_id);
 OPERATE_RET tkl_timer_get_current_value(TUYA_TIMER_NUM_E timer_id, uint32_t *us);
 OPERATE_RET tkl_timer_get(TUYA_TIMER_NUM_E timer_id, uint32_t *us);
 
+/* Free-running counter mode used by timing-sensitive GPIO protocols. */
+OPERATE_RET tkl_timer_counter_init(TUYA_TIMER_NUM_E timer_id, uint32_t frequency_hz);
+OPERATE_RET tkl_timer_counter_get(TUYA_TIMER_NUM_E timer_id, uint32_t *counter);
+OPERATE_RET tkl_timer_counter_deinit(TUYA_TIMER_NUM_E timer_id);
+
 #ifdef __cplusplus
 }
 #endif
