@@ -124,19 +124,20 @@ static uint32_t __pwm_gpio_rcu(uint32_t port)
     return 0U;
 }
 
-static void __pwm_init_gpio(TUYA_PWM_NUM_E port)
+static OPERATE_RET __pwm_init_gpio(TUYA_PWM_NUM_E port)
 {
     const PWM_PIN_T *pin = &s_pwm_cfg[port].pin;
     uint32_t rcu = __pwm_gpio_rcu(pin->port);
 
     if (rcu == 0U) {
-        return;
+        return OPRT_INVALID_PARM;
     }
     rcu_periph_clock_enable(rcu);
     gpio_af_set(pin->port, pin->af, pin->pin);
     gpio_mode_set(pin->port, GPIO_MODE_AF, GPIO_PUPD_NONE, pin->pin);
     gpio_output_options_set(pin->port, GPIO_OTYPE_PP, GPIO_OSPEED_85MHZ,
                             pin->pin);
+    return OPRT_OK;
 }
 
 static uint32_t __pwm_timer_clock(uint32_t timer)
@@ -171,15 +172,20 @@ static OPERATE_RET __pwm_calc_timing(uint32_t timer, uint32_t frequency,
                                      uint32_t *prescaler,
                                      uint32_t *counter_ticks)
 {
-    uint64_t denominator;
     uint32_t clock = __pwm_timer_clock(timer);
     uint32_t divider;
-    uint32_t ticks;
+    uint32_t total_ticks;
+    uint32_t period_ticks;
+    uint64_t denominator;
+    uint64_t total_ticks_max = GD32H77X_PWM_PERIOD_MAX;
 
     if (clock == 0U || frequency == 0U) {
         return OPRT_INVALID_PARM;
     }
-    denominator = (uint64_t)frequency * GD32H77X_PWM_PERIOD_MAX;
+    if (count_mode == TUYA_PWM_CNT_UP_AND_DOWN) {
+        total_ticks_max *= 2U;
+    }
+    denominator = (uint64_t)frequency * total_ticks_max;
     divider = (uint32_t)((clock + denominator - 1U) / denominator);
     if (divider == 0U) {
         divider = 1U;
@@ -187,18 +193,24 @@ static OPERATE_RET __pwm_calc_timing(uint32_t timer, uint32_t frequency,
     if (divider > GD32H77X_PWM_PERIOD_MAX) {
         return OPRT_NOT_SUPPORTED;
     }
-    ticks = clock / (frequency * divider);
-    if (ticks < 2U) {
+    denominator = (uint64_t)frequency * divider;
+    total_ticks = (uint32_t)(((uint64_t)clock + denominator / 2U) / denominator);
+    if (total_ticks < 2U) {
         return OPRT_NOT_SUPPORTED;
     }
     if (count_mode == TUYA_PWM_CNT_UP_AND_DOWN) {
-        ticks /= 2U;
-        if (ticks < 2U) {
+        period_ticks = total_ticks / 2U;
+        if (period_ticks < 2U) {
             return OPRT_NOT_SUPPORTED;
         }
+    } else {
+        period_ticks = total_ticks;
+    }
+    if (period_ticks > GD32H77X_PWM_PERIOD_MAX) {
+        return OPRT_NOT_SUPPORTED;
     }
     *prescaler = divider - 1U;
-    *counter_ticks = ticks;
+    *counter_ticks = period_ticks;
     return OPRT_OK;
 }
 
@@ -223,6 +235,11 @@ static uint32_t __pwm_pulse_ticks(const TUYA_PWM_BASE_CFG_T *cfg,
         pulse = counter_ticks;
     }
     return pulse;
+}
+
+static bool __pwm_uses_channel_primary_output(uint32_t timer)
+{
+    return timer == TIMER0;
 }
 
 static void __pwm_apply_channel(TUYA_PWM_NUM_E port)
@@ -252,6 +269,9 @@ static void __pwm_apply_channel(TUYA_PWM_NUM_E port)
     timer_channel_output_pulse_value_config(cfg->timer, cfg->channel,
                                             __pwm_pulse_ticks(&state->cfg,
                                                               timer_state));
+    if (state->running != 0U && __pwm_uses_channel_primary_output(cfg->timer)) {
+        timer_channel_primary_output_config(cfg->timer, cfg->channel, ENABLE);
+    }
 }
 
 static OPERATE_RET __pwm_configure_timer(uint32_t timer_index,
@@ -344,7 +364,10 @@ OPERATE_RET tkl_pwm_init(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T *cfg)
         }
     }
 
-    __pwm_init_gpio(ch_id);
+    rt = __pwm_init_gpio(ch_id);
+    if (rt != OPRT_OK) {
+        return rt;
+    }
     state->cfg = *cfg;
     state->initialized = 1U;
     state->running = 0U;
@@ -362,6 +385,9 @@ OPERATE_RET tkl_pwm_deinit(TUYA_PWM_NUM_E ch_id)
     PWM_CHANNEL_CFG_T *channel = &s_pwm_cfg[ch_id];
     PWM_CHANNEL_STATE_T *state = &s_pwm_state[ch_id];
     PWM_TIMER_STATE_T *timer = &s_pwm_timer[channel->timer_index];
+    if (state->initialized == 0U) {
+        return OPRT_OK;
+    }
     (void)tkl_pwm_stop(ch_id);
     timer_channel_output_state_config(channel->timer, channel->channel,
                                       TIMER_CCX_DISABLE);
@@ -396,6 +422,10 @@ OPERATE_RET tkl_pwm_start(TUYA_PWM_NUM_E ch_id)
     }
     timer_channel_output_state_config(channel->timer, channel->channel,
                                       TIMER_CCX_ENABLE);
+    if (__pwm_uses_channel_primary_output(channel->timer)) {
+        timer_channel_primary_output_config(channel->timer, channel->channel,
+                                            ENABLE);
+    }
     s_pwm_state[ch_id].running = 1U;
     if (timer->running == 0U) {
         timer_enable(channel->timer);
@@ -413,6 +443,10 @@ OPERATE_RET tkl_pwm_stop(TUYA_PWM_NUM_E ch_id)
 
     PWM_CHANNEL_CFG_T *channel = &s_pwm_cfg[ch_id];
     PWM_TIMER_STATE_T *timer = &s_pwm_timer[channel->timer_index];
+    if (__pwm_uses_channel_primary_output(channel->timer)) {
+        timer_channel_primary_output_config(channel->timer, channel->channel,
+                                            DISABLE);
+    }
     timer_channel_output_state_config(channel->timer, channel->channel,
                                       TIMER_CCX_DISABLE);
     s_pwm_state[ch_id].running = 0U;
@@ -440,6 +474,9 @@ OPERATE_RET tkl_pwm_multichannel_start(TUYA_PWM_NUM_E *ch_id, uint8_t num)
     for (uint8_t i = 0U; i < num; ++i) {
         OPERATE_RET rt = tkl_pwm_start(ch_id[i]);
         if (rt != OPRT_OK) {
+            for (uint8_t j = 0U; j < i; ++j) {
+                (void)tkl_pwm_stop(ch_id[j]);
+            }
             return rt;
         }
     }
@@ -451,13 +488,14 @@ OPERATE_RET tkl_pwm_multichannel_stop(TUYA_PWM_NUM_E *ch_id, uint8_t num)
     if (ch_id == NULL || num == 0U) {
         return OPRT_INVALID_PARM;
     }
+    OPERATE_RET first_error = OPRT_OK;
     for (uint8_t i = 0U; i < num; ++i) {
         OPERATE_RET rt = tkl_pwm_stop(ch_id[i]);
-        if (rt != OPRT_OK) {
-            return rt;
+        if (rt != OPRT_OK && first_error == OPRT_OK) {
+            first_error = rt;
         }
     }
-    return OPRT_OK;
+    return first_error;
 }
 
 OPERATE_RET tkl_pwm_duty_set(TUYA_PWM_NUM_E ch_id, uint32_t duty)
