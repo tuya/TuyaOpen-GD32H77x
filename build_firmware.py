@@ -197,6 +197,10 @@ def main():
             output / f"{project_name}_slot_b_ecnvm.bin",
             output / ecnvm_name):
         stale.unlink(missing_ok=True)
+    for extra in output.glob(f"{project_name}_*.app.bin"):
+        extra.unlink(missing_ok=True)
+    for extra in output.glob(f"{project_name}_*.app.hex"):
+        extra.unlink(missing_ok=True)
     for extension in ("elf", "map"):
         shutil.copy2(build / f"firmware.{extension}",
                      debug_output / f"{project_name}_{project_version}.{extension}")
