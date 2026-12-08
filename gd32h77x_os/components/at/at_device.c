@@ -29,6 +29,7 @@
 #define AT_MODULE_BOOT_PROBE_TIMEOUT_MS 5000U
 #define AT_MODULE_BOOT_LINK_POLL_MS 10U
 #define AT_MODULE_BOOT_PROBE_RETRY_MS 100U
+#define AT_RECOVERY_SETTLE_MS 250U
 
 typedef struct {
     at_device_event_handler_t handler;
@@ -53,6 +54,7 @@ static bool s_module_initialization_failed;
 static volatile bool s_module_reset_active;
 static volatile bool s_ready_observed;
 static bool s_boot_probe_done;
+static volatile bool s_recovery_active;
 
 static uint32_t device_now_ms(void)
 {
@@ -225,6 +227,28 @@ static bool reset_allowed(uint32_t now)
     return s_reset_window_count < AT_RESET_MAX_IN_WINDOW;
 }
 
+static uint32_t reset_retry_delay_ms(uint32_t now)
+{
+    uint32_t delay = 0U;
+
+    if (s_reset_attempted) {
+        uint32_t elapsed = now - s_last_reset_ms;
+        if (elapsed < AT_RESET_MIN_INTERVAL_MS) {
+            delay = AT_RESET_MIN_INTERVAL_MS - elapsed;
+        }
+    }
+    if (s_reset_window_count >= AT_RESET_MAX_IN_WINDOW) {
+        uint32_t elapsed = now - s_reset_window_start_ms;
+        if (elapsed < AT_RESET_WINDOW_MS) {
+            uint32_t window_delay = AT_RESET_WINDOW_MS - elapsed;
+            if (window_delay > delay) {
+                delay = window_delay;
+            }
+        }
+    }
+    return delay == 0U ? 1U : delay;
+}
+
 static void record_reset_attempt(const at_module_reset_result_t *result, uint32_t now)
 {
     if (!result->software_reset_requested && !result->hardware_reset_attempted) return;
@@ -355,12 +379,18 @@ static int32_t run_module_reset_locked(at_module_reset_mode_t mode)
     bool ok = at_module_reset_run(mode, &s_module_reset_ops, NULL, AT_READY_TIMEOUT_MS, &result);
     (void)at_session_set_boot_ready_mode(false);
 
+    bool late_ready;
     taskENTER_CRITICAL();
     s_module_reset_active = false;
+    late_ready = s_ready_observed;
     s_ready_observed = false;
     taskEXIT_CRITICAL();
 
     record_reset_attempt(&result, device_now_ms());
+    if (!ok && late_ready && recover_transport_when_idle() == AT_STATUS_OK &&
+        probe_module_once()) {
+        ok = true;
+    }
     if (result.software_reset_requested || result.hardware_reset_attempted) {
         const at_device_event_t event = {.kind = AT_DEVICE_EVENT_RESET};
         dispatch(&event);
@@ -425,12 +455,21 @@ static int32_t recover_module_after_fault(void)
     if (!probed) {
         uint32_t now = device_now_ms();
         if (!reset_allowed(now)) {
-            AT_SUMMARY("module reset suppressed by recovery policy");
+            uint32_t retry_ms = reset_retry_delay_ms(now);
+            AT_SUMMARY("module reset suppressed by recovery policy retry=%lums",
+                       (unsigned long)retry_ms);
             xSemaphoreGive(s_module_reset_mutex);
+            vTaskDelay(pdMS_TO_TICKS(retry_ms) ? pdMS_TO_TICKS(retry_ms) : 1U);
+            request_recovery();
             return AT_STATUS_IO_ERROR;
         }
         status = run_module_reset_locked(AT_MODULE_RESET_SOFT_FIRST);
         probed = status == AT_STATUS_OK;
+        if (!probed) {
+            vTaskDelay(pdMS_TO_TICKS(AT_RECOVERY_SETTLE_MS));
+            status = recover_transport_when_idle();
+            probed = status == AT_STATUS_OK && probe_module_once();
+        }
     }
     if (probed) {
         mark_module_initialized();
@@ -453,9 +492,15 @@ static void recovery_task(void *argument)
         vTaskDelay(pdMS_TO_TICKS(50U) ? pdMS_TO_TICKS(50U) : 1U);
         if (s_isp_mode) continue;
 
+        taskENTER_CRITICAL();
+        s_recovery_active = true;
+        taskEXIT_CRITICAL();
         at_status_t status = recover_module_after_fault();
         if (status == AT_STATUS_OK) AT_LOG("module transport recovery complete");
         else AT_SUMMARY("module transport recovery failed status=%ld", (long)status);
+        taskENTER_CRITICAL();
+        s_recovery_active = false;
+        taskEXIT_CRITICAL();
     }
 }
 
@@ -626,4 +671,13 @@ at_status_t at_device_wait_events(uint32_t watermark, uint32_t timeout_ms)
 at_status_t at_device_get_capabilities(at_capabilities_t *capabilities)
 {
     return at_session_get_capabilities(capabilities);
+}
+
+bool at_device_recovery_in_progress(void)
+{
+    bool active;
+    taskENTER_CRITICAL();
+    active = s_recovery_active;
+    taskEXIT_CRITICAL();
+    return active;
 }

@@ -59,5 +59,7 @@ at_status_t at_device_negotiate(uint32_t timeout_ms);
 at_status_t at_device_execute(const at_request_t *request, at_result_t *result);
 at_status_t at_device_wait_events(uint32_t watermark, uint32_t timeout_ms);
 at_status_t at_device_get_capabilities(at_capabilities_t *capabilities);
+/* True while the asynchronous module/transport recovery sequence is running. */
+bool at_device_recovery_in_progress(void);
 
 #endif

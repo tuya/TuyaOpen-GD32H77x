@@ -54,6 +54,8 @@ static void at_socket_sleep(uint32_t milliseconds)
 #define DNS_RETRY_TIMEOUT_MS 5000U
 #define DNS_RETRY_COUNT 3U
 #define DNS_RETRY_DELAY_MS 150U
+#define TRANSPORT_RECOVERY_WAIT_MS 15000U
+#define TRANSPORT_RECOVERY_POLL_MS 25U
 #define CIPMUX_SETTLE_MS 300U
 #define DNS_CACHE_SIZE 4U
 #define DNS_CACHE_HOST_SIZE 96U
@@ -2578,6 +2580,21 @@ void at_socket_dns_cache_flush(void)
     state_unlock();
 }
 
+static bool wait_transport_recovery(void)
+{
+    uint32_t start = at_socket_now_ms();
+
+    for (;;) {
+        if (!at_session_is_poisoned() && !at_device_recovery_in_progress()) {
+            return true;
+        }
+        if ((uint32_t)(at_socket_now_ms() - start) >= TRANSPORT_RECOVERY_WAIT_MS) {
+            return !at_session_is_poisoned() && !at_device_recovery_in_progress();
+        }
+        at_socket_sleep(TRANSPORT_RECOVERY_POLL_MS);
+    }
+}
+
 at_status_t at_socket_gethostbyname(const char *domain, uint32_t *addr)
 {
     if (s_wifi_join_active) {
@@ -2633,6 +2650,14 @@ at_status_t at_socket_gethostbyname(const char *domain, uint32_t *addr)
                 }
             }
             AT_SUMMARY("DNS %s returned an invalid reply", domain);
+        }
+        /* A timeout poisons the shared transport. Do not submit another DNS
+         * command until the asynchronous recovery task has restored both the
+         * parser and module session; otherwise the retry only adds more noise. */
+        bool recovery_pending = at_session_is_poisoned() || at_device_recovery_in_progress();
+        if (recovery_pending && !wait_transport_recovery()) {
+            AT_SUMMARY("DNS %s recovery wait timed out", domain);
+            return AT_STATUS_IO_ERROR;
         }
         /* The AT resolver occasionally returns ERROR immediately while its
          * lwIP stack is still settling. A fresh AT request normally succeeds,

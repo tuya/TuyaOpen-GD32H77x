@@ -64,6 +64,10 @@ static unsigned send_count;
 static unsigned dns_count;
 static unsigned reset_count;
 static unsigned dns_failures_remaining;
+static bool dns_poison_once;
+static bool fake_session_poisoned;
+static bool fake_recovery_active;
+static unsigned fake_recovery_polls;
 static uint32_t cap_version = 3;
 static bool remote_active = true;
 static bool reject_next_cipstart;
@@ -114,7 +118,15 @@ at_status_t at_device_get_capabilities(at_capabilities_t *caps)
 { caps->version = (uint8_t)cap_version; caps->udp_send_id = 6; caps->max_send = 2048; caps->max_clients = 6; caps->max_servers = 4; return AT_STATUS_OK; }
 at_status_t at_device_wait_events(uint32_t watermark, uint32_t timeout) { (void)watermark; (void)timeout; return AT_STATUS_OK; }
 void at_device_reset_and_recover(void) { ++reset_count; }
-bool at_session_is_poisoned(void) { return false; }
+bool at_session_is_poisoned(void)
+{
+    if (fake_recovery_polls != 0U && --fake_recovery_polls == 0U) {
+        fake_session_poisoned = false;
+        fake_recovery_active = false;
+    }
+    return fake_session_poisoned;
+}
+bool at_device_recovery_in_progress(void) { return fake_recovery_active; }
 
 static void reply_set(const at_request_t *request, const char *reply)
 {
@@ -346,6 +358,12 @@ at_status_t at_device_execute(const at_request_t *request, at_result_t *result)
         if (dns_failures_remaining) {
             --dns_failures_remaining;
             reply_set(request, "ERROR\r\n");
+            if (dns_poison_once) {
+                dns_poison_once = false;
+                fake_session_poisoned = true;
+                fake_recovery_active = true;
+                fake_recovery_polls = 2U;
+            }
             return AT_STATUS_IO_ERROR;
         }
         reply_set(request, "+CIPDOMAIN:<\"203.0.113.8\">\r\nOK\r\n"); return AT_STATUS_OK;
@@ -563,6 +581,14 @@ int main(void)
     dns_count = 0U; dns_failures_remaining = 1U; now_ms = 0U;
     assert(at_socket_gethostbyname("example.com", &dns) == AT_STATUS_OK);
     assert(dns == UINT32_C(0xCB007108) && dns_count == 2U && now_ms >= 150U);
+    /* A poisoned transport must finish asynchronous recovery before the next
+     * DNS command is submitted. */
+    at_socket_dns_cache_flush();
+    dns_count = 0U; dns_failures_remaining = 1U; dns_poison_once = true;
+    fake_session_poisoned = false; fake_recovery_active = false; now_ms = 0U;
+    assert(at_socket_gethostbyname("example.com", &dns) == AT_STATUS_OK);
+    assert(dns == UINT32_C(0xCB007108) && dns_count == 2U && now_ms >= 200U);
+    assert(!fake_session_poisoned && !fake_recovery_active);
     at_socket_dns_cache_flush();
     dns_count = 0U; dns_failures_remaining = 3U;
     assert(at_socket_gethostbyname("example.com", &dns) == AT_STATUS_IO_ERROR);
