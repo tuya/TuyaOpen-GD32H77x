@@ -195,6 +195,7 @@ def main():
             output / f"{project_name}_slot_b_{project_version}.layout.json",
             output / f"{project_name}_slot_b_cnvm.bin",
             output / f"{project_name}_slot_b_ecnvm.bin",
+            output / "Watch_RTOS.hex",
             output / ecnvm_name):
         stale.unlink(missing_ok=True)
     for extra in output.glob(f"{project_name}_*.app.bin"):
@@ -301,10 +302,10 @@ def main():
                    int(partitions["primary"]["logical_base"]))
     export_application_images(
         build / "firmware.bin", boot_address, app_address,
-        output / f"{project_name}_{project_version}",
+        debug_output / f"{project_name}_{project_version}",
         ecnvm_bin if ecnvm_enabled else None,
         int(partitions["ecnvm_code"]["logical_base"]) if ecnvm_enabled else None,
-        hex_name="Watch_RTOS.hex", direct_boot=direct_boot)
+        direct_boot=direct_boot)
     print(f"Application HEX/BIN begins at 0x{app_address:08X}. "
           "HEX includes any ECNVM code payload.")
 

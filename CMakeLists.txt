@@ -375,19 +375,3 @@ add_custom_command(TARGET firmware POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E echo "Firmware linked with selected GD32H77X flash layout"
     VERBATIM
 )
-
-if(PLATFORM_BOARD STREQUAL "GD32H77EI_DESK_BUDDY" OR
-        PLATFORM_BOARD STREQUAL "GD32H779I_DESK_BUDDY")
-    set(GD32H77X_HEX_SECTIONS)
-    if(PLATFORM_BOARD STREQUAL "GD32H779I_DESK_BUDDY")
-        # Preserve the H779I first-stage boot sector when flashing this HEX.
-        set(GD32H77X_HEX_SECTIONS --remove-section=.boot_table)
-    endif()
-    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/Watch_RTOS.hex"
-        COMMAND "${CMAKE_OBJCOPY}" -O ihex ${GD32H77X_HEX_SECTIONS} "$<TARGET_FILE:firmware>"
-                "${CMAKE_CURRENT_BINARY_DIR}/Watch_RTOS.hex"
-        DEPENDS firmware
-        COMMENT "Creating GD-Link Intel HEX image"
-        VERBATIM)
-    add_custom_target(watch_rtos_hex ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/Watch_RTOS.hex")
-endif()
