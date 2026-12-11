@@ -166,7 +166,7 @@ void app_entry(void *argument)
             gd32h77x_console_printf(
                 "SPI_AT_DIAG cycle=%lu phase=%u pending=%u txnext=%u rxnext=%u "
                 "ready_hi=%lu ready_lo=%lu idle_to=%lu tp=%lu rp=%lu et=%lu "
-                "invalid=%lu valid=%lu stat=%08lx ctl0=%08lx cfg0=%08lx cfg1=%08lx\r\n",
+                "invalid=%lu startup=%lu steady=%lu valid=%lu stat=%08lx ctl0=%08lx cfg0=%08lx cfg1=%08lx\r\n",
                 (unsigned long)cycle, diag.link_phase, diag.tx_pending,
                 diag.tx_next, diag.rx_next,
                 (unsigned long)diag.ready_high_timeout,
@@ -176,6 +176,8 @@ void app_entry(void *argument)
                 (unsigned long)diag.spi_rp_timeout,
                 (unsigned long)diag.spi_et_timeout,
                 (unsigned long)diag.invalid_frame_count,
+                (unsigned long)diag.invalid_startup_frame_count,
+                (unsigned long)diag.invalid_established_frame_count,
                 (unsigned long)diag.valid_frame_count,
                 (unsigned long)diag.spi_stat, (unsigned long)diag.spi_ctl0,
                 (unsigned long)diag.spi_cfg0, (unsigned long)diag.spi_cfg1);

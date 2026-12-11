@@ -17,6 +17,8 @@ typedef struct {
     uint32_t spi_rp_timeout;
     uint32_t spi_et_timeout;
     uint32_t invalid_frame_count;
+    uint32_t invalid_startup_frame_count;
+    uint32_t invalid_established_frame_count;
     uint32_t invalid_magic_count;
     uint32_t invalid_version_count;
     uint32_t invalid_flags_count;

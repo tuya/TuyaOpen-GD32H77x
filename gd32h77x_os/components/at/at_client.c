@@ -75,6 +75,163 @@ static bool line_is_prefixed_ok(const char *line, size_t length)
     return true;
 }
 
+static bool line_has_prefix(const char *line, size_t length, const char *prefix)
+{
+    const size_t prefix_length = strlen(prefix);
+    return line && length >= prefix_length && memcmp(line, prefix, prefix_length) == 0;
+}
+
+static bool command_has_prefix(const char *command, size_t command_length, const char *prefix)
+{
+    const size_t prefix_length = strlen(prefix);
+    return command && command_length >= prefix_length && memcmp(command, prefix, prefix_length) == 0;
+}
+
+static bool parse_decimal(const char *text, size_t length, size_t *cursor, unsigned *value)
+{
+    unsigned parsed = 0U;
+    bool found_digit = false;
+
+    if (!text || !cursor || !value) {
+        return false;
+    }
+    while (*cursor < length && text[*cursor] >= '0' && text[*cursor] <= '9') {
+        found_digit = true;
+        unsigned digit = (unsigned)(text[*cursor] - '0');
+        if (parsed > (UINT16_MAX - digit) / 10U) {
+            return false;
+        }
+        parsed = parsed * 10U + digit;
+        ++*cursor;
+    }
+    if (!found_digit) {
+        return false;
+    }
+    *value = parsed;
+    return true;
+}
+
+static bool command_argument_id(const char *command, size_t command_length, unsigned *id)
+{
+    size_t cursor = 0U;
+
+    if (!command || !id) {
+        return false;
+    }
+    while (cursor < command_length && command[cursor] != '=') {
+        ++cursor;
+    }
+    if (cursor == command_length) {
+        return false;
+    }
+    ++cursor;
+    if (!parse_decimal(command, command_length, &cursor, id)) {
+        return false;
+    }
+    return cursor == command_length || command[cursor] == ',';
+}
+
+static bool line_is_connection_id(const char *line, size_t length, unsigned expected_id)
+{
+    unsigned id = 0U;
+    size_t cursor = 0U;
+    bool found_digit = false;
+
+    while (cursor < length && line[cursor] >= '0' && line[cursor] <= '9') {
+        found_digit = true;
+        if (id > (UINT16_MAX - (unsigned)(line[cursor] - '0')) / 10U) {
+            return false;
+        }
+        id = id * 10U + (unsigned)(line[cursor] - '0');
+        ++cursor;
+    }
+    return found_digit && id == expected_id && cursor < length && line[cursor] == ',' &&
+           (cursor + 1U == length ||
+            (length - cursor == 3U && memcmp(line + cursor + 1U, "OK", 2U) == 0));
+}
+
+static bool line_is_closed_id(const at_client_t *client, const char *line, size_t length)
+{
+    static const char closed[] = "CLOSED";
+    static const char not_active[] = "Not active connection.";
+    static const char no_active[] = "No active connection.";
+    size_t cursor = sizeof(closed) - 1U;
+    unsigned id = 0U;
+
+    if (length == sizeof(not_active) - 1U && memcmp(line, not_active, length) == 0) {
+        return true;
+    }
+    if (length == sizeof(no_active) - 1U && memcmp(line, no_active, length) == 0) {
+        return true;
+    }
+    if (length == sizeof(closed) - 1U && memcmp(line, closed, length) == 0) {
+        return !client->response_has_id;
+    }
+    if (length <= sizeof(closed) || memcmp(line, closed, sizeof(closed) - 1U) != 0 ||
+        line[cursor] != ' ' || !client->response_has_id) {
+        return false;
+    }
+    ++cursor;
+    return parse_decimal(line, length, &cursor, &id) && cursor == length && id == client->response_id;
+}
+
+static const char *command_response_prefix(const char *command, size_t length)
+{
+    if (command_has_prefix(command, length, "AT+CIPDOMAIN=")) return "+CIPDOMAIN:";
+    if (command_has_prefix(command, length, "AT+CIFSR")) return "+CIFSR:";
+    if (command_has_prefix(command, length, "AT+CIPMUX?")) return "+CIPMUX:";
+    if (command_has_prefix(command, length, "AT+CIPMODE?")) return "+CIPMODE:";
+    if (command_has_prefix(command, length, "AT+CIPTCPOPT=")) return "+CIPTCPOPT:";
+    if (command_has_prefix(command, length, "AT+CWSTATUS") ||
+        command_has_prefix(command, length, "AT+CWSTATE")) return "+CWSTATUS:";
+    if (command_has_prefix(command, length, "AT+TY553XCAP?")) return "+TY553XCAP:";
+    return NULL;
+}
+
+static void configure_response_matching(at_client_t *client, const char *command, size_t length)
+{
+    client->response_policy = AT_RESPONSE_ANY;
+    client->response_prefix = NULL;
+    client->response_id = 0U;
+    client->response_has_id = false;
+    client->response_seen = false;
+
+    if (command_has_prefix(command, length, "AT+CIPSTART=")) {
+        client->response_policy = AT_RESPONSE_CON_ID;
+        client->response_has_id = command_argument_id(command, length, &client->response_id);
+    } else if (command_has_prefix(command, length, "AT+CIPCLOSE")) {
+        client->response_policy = AT_RESPONSE_CLOSE;
+        client->response_has_id = command_argument_id(command, length, &client->response_id);
+    } else if (command_has_prefix(command, length, "AT+CIPSEND=")) {
+        client->response_policy = AT_RESPONSE_SEND_RESULT;
+    } else {
+        client->response_prefix = command_response_prefix(command, length);
+        if (client->response_prefix) {
+            client->response_policy = AT_RESPONSE_PREFIX;
+        }
+    }
+}
+
+static bool line_marks_expected_response(const at_client_t *client, const char *line, size_t length)
+{
+    switch (client->response_policy) {
+        case AT_RESPONSE_PREFIX:
+            return client->response_prefix &&
+                   line_has_prefix(line, length, client->response_prefix);
+        case AT_RESPONSE_CON_ID:
+            return client->response_has_id &&
+                   line_is_connection_id(line, length, client->response_id);
+        case AT_RESPONSE_CLOSE:
+            return line_is_closed_id(client, line, length);
+        case AT_RESPONSE_SEND_RESULT:
+            return (length == sizeof("SEND OK") - 1U && memcmp(line, "SEND OK", length) == 0) ||
+                   (length == sizeof("SEND BUSY") - 1U && memcmp(line, "SEND BUSY", length) == 0);
+        case AT_RESPONSE_ANY:
+        default:
+            return false;
+    }
+}
+
 at_callbacks_t at_client_parser_callbacks(void)
 {
     const at_callbacks_t callbacks = {.line = parser_line, .data = parser_data,
@@ -111,6 +268,11 @@ static void finish(at_client_t *client, at_result_t result)
         client->command_pending = false;
         client->saw_send_ok     = false;
         client->saw_send_busy   = false;
+        client->response_policy = AT_RESPONSE_ANY;
+        client->response_prefix = NULL;
+        client->response_id     = 0U;
+        client->response_has_id = false;
+        client->response_seen   = false;
         client->stale_ipd_ok_pending = false;
         client->plain_ok_payload = false;
         memset(client->command, 0, sizeof(client->command));
@@ -173,6 +335,7 @@ bool at_client_begin(at_client_t *client, const char *command, size_t length, bo
     client->result              = AT_RESULT_NONE;
     client->saw_send_ok         = false;
     client->saw_send_busy       = false;
+    configure_response_matching(client, command, length);
     client->stale_ipd_ok_pending = false;
     client->plain_ok_payload    = at_uart_policy_ble_payload_uses_plain_ok(command, length);
     return true;
@@ -230,6 +393,9 @@ void at_client_line(at_client_t *client, const char *line, size_t length)
          * socket layer sees SEND BUSY in the captured reply and retries. */
         client->saw_send_busy = true;
     }
+    if (line_marks_expected_response(client, line, length)) {
+        client->response_seen = true;
+    }
     if (length == sizeof("SEND FAIL") - 1U && memcmp(line, "SEND FAIL", length) == 0) {
         /* The module rejected the payload (local-socket queue full) and
          * follows up with ERROR. Treat SEND FAIL as that terminal result so
@@ -269,7 +435,9 @@ void at_client_line(at_client_t *client, const char *line, size_t length)
         return;
     }
     if ((length == 2 && memcmp(line, "OK", 2) == 0) || line_is_prefixed_ok(line, length)) {
-        finish(client, AT_RESULT_OK);
+        if (client->response_policy == AT_RESPONSE_ANY || client->response_seen) {
+            finish(client, AT_RESULT_OK);
+        }
     } else if (length == 5 && memcmp(line, "ERROR", 5) == 0) {
         finish(client, AT_RESULT_ERROR);
     }
@@ -431,6 +599,11 @@ bool at_client_resynchronize(at_client_t *client)
     client->stale_ipd_ok_pending = 0U;
     client->saw_send_ok     = false;
     client->saw_send_busy   = false;
+    client->response_policy = AT_RESPONSE_ANY;
+    client->response_prefix = NULL;
+    client->response_id     = 0U;
+    client->response_has_id = false;
+    client->response_seen   = false;
     client->plain_ok_payload = false;
     return true;
 }

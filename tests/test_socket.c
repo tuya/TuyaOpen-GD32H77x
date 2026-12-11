@@ -587,7 +587,9 @@ int main(void)
     dns_count = 0U; dns_failures_remaining = 1U; dns_poison_once = true;
     fake_session_poisoned = false; fake_recovery_active = false; now_ms = 0U;
     assert(at_socket_gethostbyname("example.com", &dns) == AT_STATUS_OK);
-    assert(dns == UINT32_C(0xCB007108) && dns_count == 2U && now_ms >= 200U);
+    /* The fake recovery state clears during the initial poison check, leaving
+     * the DNS retry spacing as the only required delay. */
+    assert(dns == UINT32_C(0xCB007108) && dns_count == 2U && now_ms >= 150U);
     assert(!fake_session_poisoned && !fake_recovery_active);
     at_socket_dns_cache_flush();
     dns_count = 0U; dns_failures_remaining = 3U;

@@ -111,6 +111,9 @@ void at_spi_transport_trace_dump(void)
                diag.rx_next, (unsigned long)diag.valid_frame_count,
                (unsigned long)diag.invalid_frame_count, (unsigned long)diag.ready_high_timeout,
                (unsigned long)diag.ready_low_timeout, (unsigned long)diag.ready_idle_timeout);
+    AT_SUMMARY("SPI_INVALID_PHASE startup=%lu established=%lu",
+               (unsigned long)diag.invalid_startup_frame_count,
+               (unsigned long)diag.invalid_established_frame_count);
     AT_SUMMARY("SPI_INVALID magic=%lu version=%lu flags=%lu reserved=%lu hcrc=%lu len=%lu pcrc=%lu pad=%lu last=%u",
                (unsigned long)diag.invalid_magic_count,
                (unsigned long)diag.invalid_version_count,
@@ -454,6 +457,13 @@ static bool rx_backpressure(const at_spi_frame_t *frame)
 static void record_invalid_frame(at_spi_frame_validation_t validation)
 {
     ++s_spi.diag.invalid_frame_count;
+    const bool startup_window =
+        (uint32_t)(spi_now_ms() - s_spi.opened_ms) <= AT_SPI_STARTUP_RESYNC_WINDOW_MS;
+    if (s_spi.link.phase != AT_SPI_LINK_ESTABLISHED || startup_window) {
+        ++s_spi.diag.invalid_startup_frame_count;
+    } else {
+        ++s_spi.diag.invalid_established_frame_count;
+    }
     s_spi.diag.last_invalid_reason = (uint8_t)validation;
     memcpy(s_spi.diag.last_invalid_header, s_spi.rx_frame,
            sizeof(s_spi.diag.last_invalid_header));

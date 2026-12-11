@@ -44,6 +44,18 @@ typedef struct {
 
 typedef enum { AT_IDLE, AT_WAIT_PROMPT, AT_WAIT_FINAL } at_phase_t;
 typedef enum {
+    /* Bare OK is the complete response. */
+    AT_RESPONSE_ANY = 0,
+    /* A command-specific result line must precede the final OK. */
+    AT_RESPONSE_PREFIX,
+    /* CIPSTART returns "<con_id>," before the final OK. */
+    AT_RESPONSE_CON_ID,
+    /* CIPCLOSE returns CLOSED/Not active before the final OK. */
+    AT_RESPONSE_CLOSE,
+    /* CIPSEND returns SEND OK/SEND BUSY before the final OK. */
+    AT_RESPONSE_SEND_RESULT,
+} at_response_policy_t;
+typedef enum {
     /* Default for unmodified 1.0.3g: safe only for idle AT liveness probe. */
     AT_WIRE_PROBE_ONLY,
     /* Trailer-aware IPD mode used by CAP2 and stock CIPMUX=1 firmware. Full-frame
@@ -67,6 +79,11 @@ typedef struct {
     uint8_t                  stale_ipd_ok_pending;
     bool                     saw_send_ok;
     bool                     saw_send_busy;
+    at_response_policy_t     response_policy;
+    const char              *response_prefix;
+    unsigned                 response_id;
+    bool                     response_has_id;
+    bool                     response_seen;
     bool                     plain_ok_payload;
     bool                     command_pending;
     bool                     boot_ready_mode;

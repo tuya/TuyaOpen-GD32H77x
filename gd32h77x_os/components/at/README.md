@@ -33,3 +33,38 @@ the current implementation; SPI can be added as another transport without
 changing the client, parser, session or socket layers. Code, files and APIs use
 functional names such as `client`, `parser`, `socket`, `session` and
 `uart_transport`; they do not identify a module, board or integration consumer.
+
+## Transaction ownership
+
+Each request has one response policy selected when the command begins:
+
+- `AT_RESPONSE_ANY`: a bare `OK` is the complete response.
+- `AT_RESPONSE_PREFIX`: a command-specific result prefix must arrive first.
+- `AT_RESPONSE_CON_ID`: CIPSTART must report the expected connection id.
+- `AT_RESPONSE_CLOSE`: CIPCLOSE must report the expected close result.
+- `AT_RESPONSE_SEND_RESULT`: CIPSEND must report `SEND OK` or `SEND BUSY`.
+
+Lines arriving after the previous terminal result are never captured into the
+next request. The session also requires a short RX-quiet window before sending
+a new command, so a late close URC and its trailing `OK` can be drained first.
+This keeps URC dispatch, response capture, and command ownership separate even
+when the module delivers a response across multiple SPI/UART frames.
+
+SPI diagnostics separate invalid frames during the startup/resynchronization
+window from invalid frames after that window. Use
+`invalid_established_frame_count` for the steady-state bad-frame rate; startup
+header failures are expected while the peer is booting and must not be mixed
+into the runtime error rate.
+
+## Validated baseline (2026-12-11)
+
+- `net_multi`: 54/54 checks passed with no new established invalid frames.
+- TuyaOpen HTTP 5-round run: 5/5 upload and 5/5 download passed.
+- HTTP run SPI delta: 51,000 valid frames, 2 established invalid frames
+  (`0.0039%`), no transport poison.
+- AT response serialization, URC dispatch and delayed-close cleanup remained
+  stable; ready timeout counters stayed at zero.
+
+Treat this as the regression baseline. Reopen the AT/SPI transaction policy
+only if a longer run produces poison, serialization errors, or a materially
+higher established invalid-frame rate.

@@ -419,7 +419,7 @@ static void accept_close_v2_are_out_of_band(void)
     assert(at_client_set_wire_mode(&client, AT_WIRE_ATOMIC_IPD_TRAILER));
     at_callbacks_t callbacks = at_client_parser_callbacks();
     at_parser_init(&parser, &callbacks, &client);
-    assert(at_client_begin(&client, "AT+CIPSTATE?", 12, false, 0, 100));
+    assert(at_client_begin(&client, "AT+PING", 7, false, 0, 100));
     for (size_t i = 0; i < sizeof(stream) - 1U; ++i) at_parser_feed(&parser, (const uint8_t *)stream + i, 1U);
     assert(c.accepts_v2 == 1 && c.closes_v2 == 1 && c.lines == 0 && at_client_busy(&client));
     at_parser_feed(&parser, (const uint8_t *)"OK\r\n", 4U);
@@ -526,6 +526,58 @@ static void prefixed_ok_completes_cipstart(void)
     take_result(&client, AT_RESULT_OK);
 }
 
+static void stale_response_cannot_complete_next_command(void)
+{
+    static const char domain_command[] = "AT+CIPDOMAIN=\"1.1.1.1\"";
+    static const char start_command[] = "AT+CIPSTART=14,\"TCP\",\"1.1.1.1\",53,0";
+    static const char close_command[] = "AT+CIPCLOSE=14";
+    static const char domain_reply[] = "+CIPDOMAIN:<\"1.1.1.1\">";
+    at_client_t client;
+
+    at_client_init(&client, NULL, NULL);
+    assert(at_client_set_wire_mode(&client, AT_WIRE_ATOMIC_NO_IPD_TRAILER));
+
+    assert(at_client_begin(&client, domain_command, sizeof(domain_command) - 1U, false, 0U, 100U));
+    /* A late CIPSTART/close trailer from the previous transaction is not the
+     * result of CIPDOMAIN, even though it contains a bare OK. */
+    at_client_line(&client, "14", 2U);
+    at_client_line(&client, "OK", 2U);
+    at_client_line(&client, "Not active connection.", sizeof("Not active connection.") - 1U);
+    at_client_line(&client, "OK", 2U);
+    assert(at_client_busy(&client));
+    at_client_line(&client, domain_reply, sizeof(domain_reply) - 1U);
+    assert(at_client_busy(&client));
+    at_client_line(&client, "OK", 2U);
+    take_result(&client, AT_RESULT_OK);
+
+    assert(at_client_begin(&client, start_command, sizeof(start_command) - 1U, false, 0U, 100U));
+    at_client_line(&client, domain_reply, sizeof(domain_reply) - 1U);
+    at_client_line(&client, "OK", 2U);
+    at_client_line(&client, "15,", 3U);
+    at_client_line(&client, "OK", 2U);
+    assert(at_client_busy(&client));
+    at_client_line(&client, "14,", 3U);
+    at_client_line(&client, "OK", 2U);
+    take_result(&client, AT_RESULT_OK);
+
+    assert(at_client_begin(&client, close_command, sizeof(close_command) - 1U, false, 0U, 100U));
+    at_client_line(&client, "OK", 2U);
+    at_client_line(&client, "CLOSED 15", sizeof("CLOSED 15") - 1U);
+    at_client_line(&client, "OK", 2U);
+    assert(at_client_busy(&client));
+    at_client_line(&client, "CLOSED 14", sizeof("CLOSED 14") - 1U);
+    at_client_line(&client, "OK", 2U);
+    take_result(&client, AT_RESULT_OK);
+
+    /* Empty result sets are explicitly represented by a bare OK. */
+    assert(at_client_begin(&client, "AT+CIPSTATE?", sizeof("AT+CIPSTATE?") - 1U, false, 0U, 100U));
+    at_client_line(&client, "OK", 2U);
+    take_result(&client, AT_RESULT_OK);
+    assert(at_client_begin(&client, "AT+TY553XSERVER?", sizeof("AT+TY553XSERVER?") - 1U, false, 0U, 100U));
+    at_client_line(&client, "OK", 2U);
+    take_result(&client, AT_RESULT_OK);
+}
+
 int main(void)
 {
     transaction_and_prompt();
@@ -550,6 +602,7 @@ int main(void)
     on_demand_response_data_owns_no_trailer_ok();
     bounded_and_probe_only();
     prefixed_ok_completes_cipstart();
+    stale_response_cannot_complete_next_command();
     puts("UART AT client checks passed");
     return 0;
 }

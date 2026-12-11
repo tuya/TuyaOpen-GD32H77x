@@ -37,6 +37,11 @@
 #define AT_EVENT_TASK_STACK     2048U
 #define AT_TASK_PRIORITY        5U
 #define AT_IO_POLL_MS           5U
+/* A close URC and its trailing OK can still be in flight when the next host
+ * request is queued. Let the parser drain those complete lines before putting
+ * a new command on the wire; otherwise one transaction's tail is attributed to
+ * the next command. */
+#define AT_COMMAND_RX_QUIET_MS  10U
 
 /* A frame header that promises more bytes than the module ever delivers would
  * otherwise leave the parser in PAYLOAD forever, blocking every later
@@ -120,6 +125,19 @@ enum {
 
 static transport_t s_transport;
 static bool s_init_failed_with_live_worker;
+
+static bool command_is_credential(const char *command, size_t length)
+{
+    static const char *const prefixes[] = {"AT+CWJAP", "AT+CWSAP"};
+    if (!command) return false;
+    for (size_t i = 0U; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        size_t prefix_length = strlen(prefixes[i]);
+        if (length >= prefix_length && memcmp(command, prefixes[i], prefix_length) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 #if defined(GD32H77X_AT_QUEUE_PSRAM) && (GD32H77X_AT_QUEUE_PSRAM == 1)
 static bool event_queue_storage_verify(void *storage)
@@ -271,11 +289,13 @@ static void client_line(void *context, const char *line, size_t length)
     (void)context;
     AT_LOG("AT LINE active=%d phase=%d len=%lu text=%.*s", s_transport.request_active ? 1 : 0,
               (int)s_transport.client.phase, (unsigned long)length, (int)length, line);
-    if (s_transport.request_active && length == sizeof("SEND OK") - 1U &&
+    if (s_transport.request_active && s_transport.request_started &&
+        length == sizeof("SEND OK") - 1U &&
         memcmp(line, "SEND OK", length) == 0) {
         s_transport.request.saw_send_ok = true;
     }
-    if (s_transport.request_active && length == sizeof("SEND BUSY") - 1U &&
+    if (s_transport.request_active && s_transport.request_started &&
+        length == sizeof("SEND BUSY") - 1U &&
         memcmp(line, "SEND BUSY", length) == 0) {
         s_transport.request.saw_send_busy = true;
     }
@@ -283,17 +303,19 @@ static void client_line(void *context, const char *line, size_t length)
      * transfer with plain OK, unlike the socket CIPSEND family which emits
      * SEND OK followed by OK.  Keep that exception tied to this exact command
      * and only after the prompt payload has been sent. */
-    if (s_transport.request_active && s_transport.request.prompt_seen && s_transport.request.payload_sent &&
+    if (s_transport.request_active && s_transport.request_started &&
+        s_transport.request.prompt_seen && s_transport.request.payload_sent &&
         length == 2U && memcmp(line, "OK", 2U) == 0 &&
         at_uart_policy_ble_payload_uses_plain_ok(s_transport.request.command,
                                                     s_transport.request.command_length)) {
         s_transport.request.saw_send_ok = true;
     }
-    if (s_transport.request_active && length == sizeof("SEND FAIL") - 1U &&
+    if (s_transport.request_active && s_transport.request_started &&
+        length == sizeof("SEND FAIL") - 1U &&
         memcmp(line, "SEND FAIL", length) == 0) {
         s_transport.request.saw_send_fail = true;
     }
-    if (s_transport.request_active &&
+    if (s_transport.request_active && s_transport.request_started &&
         !at_uart_policy_capture_line(s_transport.request.reply, sizeof(s_transport.request.reply),
                                         &s_transport.request.reply_length, line, length)) {
         s_transport.request.reply_overflow = true;
@@ -664,10 +686,13 @@ static void finish_request(at_result_t result)
                                      (uint32_t)(finished_ms - s_transport.request.payload_sent_ms) :
                                      (s_transport.request.prompt_ms ?
                                       (uint32_t)(finished_ms - s_transport.request.prompt_ms) : 0U);
-        AT_SUMMARY("AT timing result=%d queue=%lums cmd_to_prompt=%lums payload=%lums response=%lums total=%lums cmd=%.*s",
+        const char *logged_command =
+            command_is_credential(s_transport.request.command, s_transport.request.command_length) ?
+            "AT+credential=<redacted>" : s_transport.request.command;
+        AT_SUMMARY("AT timing result=%d queue=%lums cmd_to_prompt=%lums payload=%lums response=%lums total=%lums cmd=%s",
                    (int)result, (unsigned long)queue_ms, (unsigned long)prompt_ms,
                    (unsigned long)payload_ms, (unsigned long)response_ms, (unsigned long)total_ms,
-                   (int)s_transport.request.command_length, s_transport.request.command);
+                   logged_command);
     }
     s_transport.result = result;
     s_transport.request.event_watermark = s_transport.event_enqueued;
@@ -715,9 +740,12 @@ static void begin_request(const request_t *request)
         !at_client_take_command(&s_transport.client, command, sizeof(command), &command_length)) {
         /* The request never reached the UART. Report every guard so a stuck
          * client can be told apart from a poisoned link in the field. */
-        AT_SUMMARY("AT begin rejected cmd=%.*s len=%lu phase=%d tainted=%d result_ready=%d suppress_ipd=%d "
+        const char *logged_command =
+            command_is_credential(request->command, request->command_length) ?
+            "AT+credential=<redacted>" : request->command;
+        AT_SUMMARY("AT begin rejected cmd=%s len=%lu phase=%d tainted=%d result_ready=%d suppress_ipd=%d "
                       "pending=%d wire=%d poisoned=%d in_frame=%d",
-                      (int)request->command_length, request->command,
+                      logged_command,
                       (unsigned long)request->command_length, (int)s_transport.client.phase,
                       s_transport.client.tainted, s_transport.client.result_ready,
                       (int)s_transport.client.suppress_ipd_ok, s_transport.client.command_pending,
@@ -738,7 +766,9 @@ static void begin_request(const request_t *request)
 static void start_pending_request(void)
 {
     if (!s_transport.request_active || s_transport.request_started || s_transport.poisoned ||
-        s_transport.client.suppress_ipd_ok || at_parser_in_frame(&s_transport.parser)) {
+        s_transport.client.suppress_ipd_ok || at_parser_in_frame(&s_transport.parser) ||
+        xStreamBufferBytesAvailable(s_transport.rx_stream) != 0U ||
+        (uint32_t)(now_ms() - s_transport.rx_last_byte_ms) < AT_COMMAND_RX_QUIET_MS) {
         return;
     }
     /* begin_request() can finish synchronously; mark started first so that a
@@ -759,10 +789,11 @@ static void handle_client_result(void)
                 s_transport.request.payload_sent,
                 result == AT_RESULT_TIMEOUT);
         if (result != AT_RESULT_OK && result != AT_RESULT_ERROR && !expected_boot_ready) {
-            int cmd_len = (int)s_transport.request.command_length;
-            if (cmd_len >= 2) cmd_len -= 2;
-            AT_ERROR("AT transaction failed result=%d cmd=%.*s payload=%lu prompt=%d sent=%d send_ok=%d",
-                          (int)result, cmd_len, s_transport.request.command,
+            const char *logged_command =
+                command_is_credential(s_transport.request.command, s_transport.request.command_length) ?
+                "AT+credential=<redacted>" : s_transport.request.command;
+            AT_ERROR("AT transaction failed result=%d cmd=%s payload=%lu prompt=%d sent=%d send_ok=%d",
+                          (int)result, logged_command,
                           (unsigned long)s_transport.request.payload_length,
                           s_transport.request.prompt_seen ? 1 : 0,
                           s_transport.request.payload_sent ? 1 : 0,
@@ -779,9 +810,12 @@ static void handle_client_result(void)
                                               s_transport.request.saw_send_busy,
                                               s_transport.request.saw_send_fail,
                                               result == AT_RESULT_OK)) {
-            AT_SUMMARY("payload result mismatch cmd=%.*s ok=%d prompt=%d sent=%d send_ok=%d send_busy=%d send_fail=%d "
+            const char *logged_command =
+                command_is_credential(s_transport.request.command, s_transport.request.command_length) ?
+                "AT+credential=<redacted>" : s_transport.request.command;
+            AT_SUMMARY("payload result mismatch cmd=%s ok=%d prompt=%d sent=%d send_ok=%d send_busy=%d send_fail=%d "
                           "reply=%.*s",
-                          (int)s_transport.request.command_length, s_transport.request.command,
+                          logged_command,
                           result == AT_RESULT_OK, s_transport.request.prompt_seen,
                           s_transport.request.payload_sent, s_transport.request.saw_send_ok,
                           s_transport.request.saw_send_busy, s_transport.request.saw_send_fail,
@@ -925,8 +959,11 @@ static void rx_task(void *argument)
              * request-level timeout, not evidence that the AT transport is
              * corrupt. Keep the parser and transport synchronized so the next
              * request can run as soon as the current frame completes. */
-            AT_SUMMARY("AT request pending timeout cmd=%.*s wait=%lums limit=%lums in_frame=%d suppress_ipd=%d",
-                          (int)s_transport.request.command_length, s_transport.request.command,
+            const char *logged_command =
+                command_is_credential(s_transport.request.command, s_transport.request.command_length) ?
+                "AT+credential=<redacted>" : s_transport.request.command;
+            AT_SUMMARY("AT request pending timeout cmd=%s wait=%lums limit=%lums in_frame=%d suppress_ipd=%d",
+                          logged_command,
                           (unsigned long)request_wait_ms, (unsigned long)s_transport.request.timeout_ms,
                           at_parser_in_frame(&s_transport.parser) ? 1 : 0,
                           s_transport.client.suppress_ipd_ok ? 1 : 0);
@@ -1134,8 +1171,10 @@ static int32_t submit_locked(const char *command, size_t length, const void *pay
     }
     if (xSemaphoreTake(s_transport.result_ready,
                        pdMS_TO_TICKS(result_wait_ms)) != pdTRUE) {
-        AT_SUMMARY("AT transaction timeout cmd=%.*s wait_prompt=%d payload=%lu timeout=%lums poisoned=%d",
-                  (int)length, command, wait_prompt ? 1 : 0, (unsigned long)payload_length,
+        const char *logged_command = command_is_credential(command, length) ?
+                                     "AT+credential=<redacted>" : command;
+        AT_SUMMARY("AT transaction timeout cmd=%s wait_prompt=%d payload=%lu timeout=%lums poisoned=%d",
+                  logged_command, wait_prompt ? 1 : 0, (unsigned long)payload_length,
                   (unsigned long)timeout_ms, s_transport.poisoned ? 1 : 0);
         set_poison(ISR_FAULT_CALLER_TIMEOUT);
         *result = AT_RESULT_TIMEOUT;
@@ -1144,9 +1183,7 @@ static int32_t submit_locked(const char *command, size_t length, const void *pay
     *result = s_transport.result;
     if (*result != AT_RESULT_OK) {
         bool expected_boot_ready = s_transport.boot_ready_mode && *result == AT_RESULT_RESET;
-        bool credential = request->command_length >= 13U &&
-                          (memcmp(request->command, "AT+CWJAP_CUR", 13U) == 0 ||
-                           memcmp(request->command, "AT+CWSAP_CUR", 13U) == 0);
+        bool credential = command_is_credential(request->command, request->command_length);
         if (expected_boot_ready) {
             AT_LOG("boot READY interrupted AT probe");
         } else if (credential) {
@@ -1187,8 +1224,7 @@ static int32_t execute_locked(const at_request_t *request, at_result_t *result)
         return AT_STATUS_INVALID_PARAM;
     }
     const char *command = request->command;
-    if (request->command_length >= 13U &&
-        (memcmp(command, "AT+CWJAP_CUR", 13U) == 0 || memcmp(command, "AT+CWSAP_CUR", 13U) == 0)) {
+    if (command_is_credential(command, request->command_length)) {
         AT_LOG("AT TX credential command (arguments redacted)");
     } else {
         AT_LOG("AT TX %.*s timeout=%lums", (int)request->command_length, command,

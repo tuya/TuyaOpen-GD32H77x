@@ -117,6 +117,23 @@ def main() -> int:
         failures.append("AT server slots were not widened for the AP->LAN overlap")
     if "struct timeval tv = {12, 0};" not in atcmd_tcpip:
         failures.append("AT CIPSTART connect timeout is not 12 s")
+    recvdata = atcmd_tcpip[atcmd_tcpip.find("void at_cip_recvdata"):]
+    transient_start = recvdata.find("bool transient =")
+    transient = recvdata[transient_start:recvdata.find(";", transient_start) + 1]
+    if "ENOTCONN" in transient or "recv_sz == 0" in transient:
+        failures.append("CIPRECVDATA hides disconnected/EOF sockets as transient")
+    if "cip_info.cli[idx].type == CIP_TYPE_UDP" not in recvdata:
+        failures.append("CIPRECVDATA lacks the UDP zero-length datagram exception")
+    if 'cip_info_cli_free_reason(idx, recv_sz == 0 ? "REMOTE_EOF" : "REMOTE_ERROR");' not in recvdata:
+        failures.append("terminal CIPRECVDATA errors do not retire the socket")
+    if "Keep the receive worker alive across ordinary socket close/reopen" not in atcmd_tcpip:
+        failures.append("Cip Rcv is torn down after every last-socket close")
+    close_body = atcmd_tcpip[atcmd_tcpip.find("void at_cip_close(int argc"):]
+    close_body = close_body[:close_body.find("void at_cip_status(int argc")]
+    if close_body.count("at_cip_close_all();") > 3:
+        failures.append("CIPMUX close still falls back to stopping the shared worker")
+    if "cip_info.cli[con_id].stop_flag = 1;" not in close_body:
+        failures.append("CIPMUX single-socket close does not use stop_flag")
 
     if failures:
         for failure in failures:

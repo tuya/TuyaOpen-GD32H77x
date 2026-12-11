@@ -18,8 +18,10 @@ static void multi_observe(void *context,const at_device_event_t *event)
 static void multi_dump(void)
 {
     at_spi_transport_diag_t d;at_spi_transport_diag_get(&d);
-    gd32h77x_console_printf("NET_DIAG_SPI valid=%u invalid=%u ready_hi=%u ready_lo=%u idle=%u tp=%u rp=%u et=%u phase=%u\r\n",
-        (unsigned)d.valid_frame_count,(unsigned)d.invalid_frame_count,(unsigned)d.ready_high_timeout,
+    gd32h77x_console_printf("NET_DIAG_SPI valid=%u invalid=%u startup=%u steady=%u ready_hi=%u ready_lo=%u idle=%u tp=%u rp=%u et=%u phase=%u\r\n",
+        (unsigned)d.valid_frame_count,(unsigned)d.invalid_frame_count,
+        (unsigned)d.invalid_startup_frame_count,(unsigned)d.invalid_established_frame_count,
+        (unsigned)d.ready_high_timeout,
         (unsigned)d.ready_low_timeout,(unsigned)d.ready_idle_timeout,(unsigned)d.spi_tp_timeout,
         (unsigned)d.spi_rp_timeout,(unsigned)d.spi_et_timeout,d.link_phase);
     for(unsigned raw=0;raw<32;++raw)if(multi_rx_bytes[raw])

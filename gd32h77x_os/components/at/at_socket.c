@@ -25,6 +25,7 @@
 #define STREAM_RX_FETCH_SIZE 4096U
 #define STREAM_RX_FETCH_RETRY_COUNT 2U
 #define STREAM_RX_FETCH_RETRY_DELAY_MS 10U
+#define STREAM_RX_EMPTY_RETRY_COUNT 50U
 #define STREAM_TX_CHUNK_SIZE 4096U
 #define SEND_FAIL_RETRY_COUNT 4U
 #define UDP_QUEUE_DEPTH 2U
@@ -2334,6 +2335,7 @@ int at_socket_recv(int fd, void *buf, uint32_t len)
     if (slot.state == SLOT_LISTENER) return fail_with(AT_SOCKET_ERRNO_INVALID);
     uint32_t start = at_socket_now_ms();
     uint32_t fetch_errors = 0U;
+    uint32_t empty_fetches = 0U;
     bool retry_fetch = false;
     for (;;) {
         bool fetch = false;
@@ -2380,6 +2382,7 @@ int at_socket_recv(int fd, void *buf, uint32_t len)
             size_t reply_length = 0U;
             uint32_t watermark = 0U;
             at_status_t status = AT_STATUS_IO_ERROR;
+            bool empty_retry = false;
             if (command_length > 0 && (size_t)command_length < sizeof(command)) {
                 status = run_at_with_timeout(command, NULL, 0U, false, reply, sizeof(reply),
                                              &reply_length, &watermark, RPC_TIMEOUT_MS);
@@ -2395,6 +2398,12 @@ int at_socket_recv(int fd, void *buf, uint32_t len)
                 current->rx_fetching = false;
                 ++current->rx_fetches;
                 first_fetch = current->rx_fetches == 1U;
+                if (current->rx.size == 0U &&
+                    empty_fetches < STREAM_RX_EMPTY_RETRY_COUNT) {
+                    ++empty_fetches;
+                    retry_fetch = true;
+                    empty_retry = true;
+                }
             }
             if (status != AT_STATUS_OK && current->state == SLOT_CONNECTED) {
                 /* The module clears its own ready latch while servicing the
@@ -2427,6 +2436,13 @@ int at_socket_recv(int fd, void *buf, uint32_t len)
                 }
                 AT_LOG("socket recv fetched fd=%d raw=%d request=%u", fd, fetch_raw,
                           (unsigned)fetch_length);
+                if (empty_retry) {
+                    AT_SUMMARY("socket recv empty retry fd=%d raw=%d retry=%u/%u delay=%ums",
+                               fd, fetch_raw, (unsigned)empty_fetches,
+                               (unsigned)STREAM_RX_EMPTY_RETRY_COUNT,
+                               (unsigned)STREAM_RX_FETCH_RETRY_DELAY_MS);
+                    at_socket_sleep(STREAM_RX_FETCH_RETRY_DELAY_MS);
+                }
                 continue;
             }
             if (retry) {
