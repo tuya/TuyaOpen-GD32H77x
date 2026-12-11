@@ -128,6 +128,35 @@ static void test_zero_content_length(void)
     free_response(&response);
 }
 
+static void test_request_api_zero_content_length(void)
+{
+    static const char wire[] = "HTTP/1.1 200 OK\r\n"
+                               "content-length: 0\r\n"
+                               "connection: close\r\n\r\n";
+    uint8_t header_buffer[512];
+    HTTPRequestHeaders_t headers;
+    init_headers(&headers, header_buffer, sizeof(header_buffer));
+
+    fake_transport_t transport = {
+        .wire = wire,
+        .length = sizeof(wire) - 1U,
+        .fragment = 3U,
+    };
+    TransportInterface_t interface = {
+        .pNetworkContext = (NetworkContext_t *)(void *)&transport,
+        .send = fake_send,
+        .recv = fake_recv,
+    };
+    HTTPResponse_t response = {0};
+    HTTPStatus_t status = HTTPClient_Request(&interface, &headers, NULL, 0U, &response, 0U);
+    assert(status == HTTPSuccess);
+    assert(response.statusCode == 200U);
+    assert(response.contentLength == 0U);
+    assert(response.bodyLen == 0U);
+    assert(response.pBody == NULL);
+    free_response(&response);
+}
+
 static void test_no_content_status_without_length(void)
 {
     const char *wire = "HTTP/1.1 204 No Content\r\nserver: https\r\n\r\n";
@@ -189,6 +218,7 @@ static void test_transfer_encoding_with_content_length(void)
 int main(void)
 {
     test_zero_content_length();
+    test_request_api_zero_content_length();
     test_no_content_status_without_length();
     test_nonzero_content_length();
     test_invalid_content_length();
