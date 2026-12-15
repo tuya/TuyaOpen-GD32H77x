@@ -417,7 +417,11 @@ void at_client_line(at_client_t *client, const char *line, size_t length)
          * the AT command task can interleave its own result first. */
     }
     /* Some 553 commands emit an informational OK before asking for payload. */
-    if (client->phase == AT_WAIT_PROMPT && length == 2 && memcmp(line, "OK", 2) == 0) {
+    if (client->phase == AT_WAIT_PROMPT && length == 2 && memcmp(line, "OK", 2) == 0 &&
+        !(client->response_policy == AT_RESPONSE_SEND_RESULT && client->saw_send_busy)) {
+        /* Some 553 commands emit an informational OK before the payload
+         * prompt. SEND BUSY is different: VW553 rejected the command before
+         * the prompt, so the following OK is the terminal response. */
         if (client->events.line) {
             client->events.line(client->context, line, length);
         }

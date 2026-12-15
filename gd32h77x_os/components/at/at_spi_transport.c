@@ -531,14 +531,14 @@ static void process_received_frame(void)
         }
 #endif
         record_invalid_frame(validation);
-#if !AT_SPI_CS_ONLY
-        if (++s_spi.bad_frame_count >= AT_SPI_BAD_FRAME_LIMIT) {
+        const bool invalid_startup_window =
+            (uint32_t)(spi_now_ms() - s_spi.opened_ms) <= AT_SPI_STARTUP_RESYNC_WINDOW_MS;
+        if (s_spi.link.phase == AT_SPI_LINK_ESTABLISHED && !invalid_startup_window &&
+            ++s_spi.bad_frame_count >= AT_SPI_BAD_FRAME_LIMIT) {
             s_spi.bad_frame_count = 0U;
-            if (s_spi.link.phase == AT_SPI_LINK_ESTABLISHED) {
-                reset_link_and_notify();
-            }
+            AT_SUMMARY("SPI established invalid burst; restarting link handshake");
+            reset_link_and_notify();
         }
-#endif
         return;
     }
     s_spi.diag.valid_frame_count++;

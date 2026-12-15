@@ -51,6 +51,11 @@ static void at_socket_sleep(uint32_t milliseconds)
     vTaskDelay(pdMS_TO_TICKS(milliseconds));
 }
 #define RPC_TIMEOUT_MS 10000U
+#define CIPSTART_TIMEOUT_MS 15000U
+#define DEFAULT_SEND_TIMEOUT_MS 60000U
+/* VW553 closes a socket after 5 s without TX byte progress. Keep a host-side
+ * fallback so a missing close event cannot hold one send for a full minute. */
+#define SEND_BUSY_DEADLINE_MS 15000U
 #define DNS_TIMEOUT_MS 20000U
 #define DNS_RETRY_TIMEOUT_MS 5000U
 #define DNS_RETRY_COUNT 3U
@@ -63,6 +68,7 @@ static void at_socket_sleep(uint32_t milliseconds)
 #define DNS_CACHE_TTL_MS 60000U
 
 static void cleanup_stale_servers(void);
+static bool wait_transport_recovery(void);
 
 typedef enum { SLOT_FREE, SLOT_CREATED, SLOT_CONNECTING, SLOT_CONNECTED, SLOT_CLOSING, SLOT_LISTENER,
                SLOT_STARTING_LISTENER, SLOT_NO_REMOTE, SLOT_QUARANTINE, SLOT_FAILED, SLOT_EOF } slot_state_t;
@@ -673,7 +679,7 @@ static int reserve_slot(at_socket_type_t type)
             s_slots[i].remote_id = -1;
             s_slots[i].lwip_fd = -1;
             s_slots[i].recv_timeout = -1;
-            s_slots[i].send_timeout = (int)RPC_TIMEOUT_MS;
+            s_slots[i].send_timeout = (int)DEFAULT_SEND_TIMEOUT_MS;
             state_unlock();
             AT_LOG("socket create fd=%u type=%d", i, (int)type);
             return (int)i;
@@ -1059,7 +1065,7 @@ static bool accept_v2_locked(const pending_accept_t *pending)
     socket_slot_clear_locked(accepted); accepted->generation = gen; accepted->state = SLOT_CONNECTED;
     accepted->type = AT_SOCKET_TYPE_STREAM; accepted->remote_id = (int)pending->con_id;
     accepted->remote_generation = pending->generation; accepted->lwip_fd = pending->lwip_fd;
-    accepted->recv_timeout = -1; accepted->send_timeout = (int)RPC_TIMEOUT_MS;
+    accepted->recv_timeout = -1; accepted->send_timeout = (int)DEFAULT_SEND_TIMEOUT_MS;
     (void)parse_ipv4(pending->peer_ipv4, &accepted->peer_addr); accepted->peer_port = pending->peer_port;
     unsigned at = (listener->accepted_head + listener->accepted_count++) % ACCEPT_QUEUE_DEPTH;
     listener->accepted[at] = child; listener->accepted_addr[at] = accepted->peer_addr;
@@ -1156,16 +1162,19 @@ at_socket_errno_t at_socket_connect(int fd, uint32_t addr, uint16_t port)
     else
         (void)snprintf(command, sizeof(command), "AT+CIPSTART=%d,\"UDP\",\"%s\",%u", remote, ip,
                        (unsigned)port);
-    int32_t status = run_at(command, NULL, 0, false, reply, sizeof(reply), &reply_length, NULL);
+    /* VW553 gives CIPSTART up to 12 seconds to establish the remote TCP link.
+     * The generic 10 second RPC limit would otherwise expire first and turn a
+     * normal connection failure into an AT transport failure. */
+    int32_t status = run_at_with_timeout(command, NULL, 0, false, reply, sizeof(reply),
+                                         &reply_length, NULL, CIPSTART_TIMEOUT_MS);
     if (status != AT_STATUS_OK) {
         AT_LOG("%s failed status=%ld reply=%.*s", command, (long)status, (int)reply_length, reply);
         if (reply_length == 0U) {
-            /* An empty reply means the AT task did not answer within the RPC
-             * timeout. Resetting AT here also tears down the station link
-             * and forces a full re-join, which is far more disruptive than the
-             * failed socket. Leave the module running; the upper layer retries
-             * and the transport recovers independently. */
-            AT_SUMMARY("CIPSTART con=%d timed out after %lums, leaving AT running", remote,
+            /* No terminal response means the AT transaction lost ownership.
+             * at_device_execute() has already quarantined the session and
+             * will resynchronize it without resetting the station unless the
+             * module itself fails the recovery probe. */
+            AT_SUMMARY("CIPSTART con=%d timed out after %lums; session recovery required", remote,
                           (unsigned long)(at_socket_now_ms() - connect_start));
             return fail_with(AT_SOCKET_ERRNO_CONNECTION_RESET);
         }
@@ -1538,13 +1547,14 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
         return fail_with(AT_SOCKET_ERRNO_NOT_CONNECTED);
     }
     char reply[256]; size_t reply_length = 0;
-    uint32_t requested_timeout = slot.send_timeout < 0 ? RPC_TIMEOUT_MS : (uint32_t)slot.send_timeout;
-    uint32_t timeout = requested_timeout;
-    if (timeout > RPC_TIMEOUT_MS) {
-        AT_LOG("socket send timeout capped fd=%d requested=%lums capped=%lums",
-                  fd, (unsigned long)requested_timeout, (unsigned long)RPC_TIMEOUT_MS);
-        timeout = RPC_TIMEOUT_MS;
-    }
+    uint32_t requested_timeout = slot.send_timeout < 0 ? DEFAULT_SEND_TIMEOUT_MS :
+                                  (uint32_t)slot.send_timeout;
+    /* SEND BUSY is a flow-control response, not evidence that the socket is
+     * dead. Keep each AT command bounded, but let a blocking send spend its
+     * caller-visible timeout waiting for downstream queue capacity. */
+    uint32_t command_timeout = requested_timeout < RPC_TIMEOUT_MS ?
+                               requested_timeout : RPC_TIMEOUT_MS;
+    if (!command_timeout) command_timeout = RPC_TIMEOUT_MS;
     uint32_t send_start = at_socket_now_ms();
     int32_t status = AT_STATUS_OK;
     uint8_t send_fail_retries = 0U;
@@ -1554,7 +1564,7 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
         reply_length = 0U;
         reply[0] = '\0';
         status = run_at_with_timeout(command, buf, length, true, reply, sizeof(reply), &reply_length,
-                                     NULL, timeout);
+                                     NULL, command_timeout);
         bool send_failed = false;
         bool send_busy = false;
         bool send_ok = false;
@@ -1588,14 +1598,19 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
             if (slot.nonblock) {
                 return fail_with(AT_SOCKET_ERRNO_AGAIN);
             }
-            if (busy_elapsed >= timeout) {
-                AT_WARN("socket send busy deadline fd=%d remote=%d len=%u elapsed=%lums retries=%lu",
+            if (busy_elapsed >= SEND_BUSY_DEADLINE_MS) {
+                /* The VW553 no-progress watchdog is the primary recovery path;
+                 * this deadline only prevents an unbounded caller-side wait if
+                 * the module close event is delayed or lost. */
+                AT_WARN("socket send busy bounded deadline fd=%d remote=%d len=%u elapsed=%lums retries=%lu",
                         fd, slot.remote_id, (unsigned)length, (unsigned long)busy_elapsed,
                         (unsigned long)send_busy_retries);
-                if (slot.type == AT_SOCKET_TYPE_STREAM) {
-                    mark_stream_send_failed(idx, slot.generation);
-                    return fail_with(AT_SOCKET_ERRNO_CONNECTION_RESET);
-                }
+                return fail_with(AT_SOCKET_ERRNO_AGAIN);
+            }
+            if (busy_elapsed >= requested_timeout) {
+                AT_WARN("socket send busy caller deadline fd=%d remote=%d len=%u elapsed=%lums retries=%lu",
+                        fd, slot.remote_id, (unsigned)length, (unsigned long)busy_elapsed,
+                        (unsigned long)send_busy_retries);
                 return fail_with(AT_SOCKET_ERRNO_AGAIN);
             }
             uint32_t busy_delay_ms = 10U;
@@ -2429,6 +2444,27 @@ int at_socket_recv(int fd, void *buf, uint32_t len)
                 current->rx_fetching = false;
             }
             state_unlock();
+            if (status != AT_STATUS_OK &&
+                (transport_poisoned || at_device_recovery_in_progress()) &&
+                fetch_state == SLOT_CONNECTED &&
+                current_generation == fetch_generation &&
+                fetch_errors < STREAM_RX_FETCH_RETRY_COUNT) {
+                AT_SUMMARY("socket recv waiting transport recovery fd=%d raw=%d gen=%lu request=%u",
+                           fd, fetch_raw, (unsigned long)fetch_generation, (unsigned)fetch_length);
+                if (wait_transport_recovery() && state_lock()) {
+                    current = &s_slots[idx];
+                    if (current->generation == fetch_generation && current->state == SLOT_CONNECTED) {
+                        ++fetch_errors;
+                        current->rx_fetching = true;
+                        retry = true;
+                        retry_delay_ms = 0U;
+                        retry_fetch = true;
+                    } else if (current->generation == fetch_generation) {
+                        current->rx_fetching = false;
+                    }
+                    state_unlock();
+                }
+            }
             if (status == AT_STATUS_OK) {
                 if (first_fetch) {
                     AT_SUMMARY("socket on-demand fetch fd=%d raw=%d request=%u", fd, fetch_raw,

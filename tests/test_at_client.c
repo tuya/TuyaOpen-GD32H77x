@@ -115,6 +115,27 @@ static void transaction_and_prompt(void)
     assert(capture.lines == 3);
 }
 
+static void send_busy_before_prompt_is_terminal(void)
+{
+    capture_t capture = {0};
+    const at_client_events_t events = {.line = event_line, .data = event_data};
+    at_client_t client;
+    at_client_init(&client, &events, &capture);
+    assert(at_client_set_wire_mode(&client, AT_WIRE_ATOMIC_NO_IPD_TRAILER));
+    assert(at_client_begin(&client, "AT+CIPSEND=1,2048", 17U, true, 0U, 500U));
+
+    char command[AT_COMMAND_SIZE + 2U];
+    size_t command_length = 0U;
+    assert(at_client_take_command(&client, command, sizeof(command), &command_length));
+
+    /* VW553 rejected the queue before asking for '>'. The following OK is
+     * terminal, not the informational OK that may precede a prompt. */
+    at_client_line(&client, "SEND BUSY", 9U);
+    assert(at_client_busy(&client));
+    at_client_line(&client, "OK", 2U);
+    take_result(&client, AT_RESULT_OK);
+}
+
 static void ipd_trailer_does_not_complete_transaction(void)
 {
     static const uint8_t           stream[] = "+IPD,3,4: OK\0!\r\nOK\r\n";
@@ -581,6 +602,7 @@ static void stale_response_cannot_complete_next_command(void)
 int main(void)
 {
     transaction_and_prompt();
+    send_busy_before_prompt_is_terminal();
     ipd_trailer_does_not_complete_transaction();
     send_busy_waits_for_following_ok();
     ipd_trailer_overtaken_by_prompt_is_dropped();

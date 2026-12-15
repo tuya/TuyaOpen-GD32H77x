@@ -63,6 +63,7 @@ static size_t last_payload_len;
 static unsigned send_count;
 static unsigned dns_count;
 static unsigned reset_count;
+static uint32_t last_cipstart_timeout;
 static unsigned dns_failures_remaining;
 static bool dns_poison_once;
 static bool fake_session_poisoned;
@@ -176,6 +177,7 @@ at_status_t at_device_execute(const at_request_t *request, at_result_t *result)
         return AT_STATUS_OK;
     }
     if (!strncmp(last_command, "AT+CIPSTART=", 12)) {
+        last_cipstart_timeout = request->timeout_ms;
         int con_id = 0;
         (void)sscanf(last_command, "AT+CIPSTART=%d,", &con_id);
         remote_id = con_id;
@@ -436,6 +438,21 @@ int main(void)
     recvdata_start = recvdata_calls;
     assert(at_socket_recv(tcp, received, sizeof(received)) == AT_SOCKET_ERRNO_AGAIN);
     assert(recvdata_errors_remaining == 0U && recvdata_calls == recvdata_start + 3U);
+    /* A poisoned AT session can recover while the logical socket remains
+     * valid. The receive is idempotent, so retry it once recovery completes
+     * instead of surfacing a transient module timeout as a dead connection. */
+    event_handler(NULL, &ready_event);
+    inject_on_demand_rx = true;
+    recvdata_errors_remaining = 1U;
+    fake_session_poisoned = true;
+    fake_recovery_active = true;
+    fake_recovery_polls = 2U;
+    recvdata_start = recvdata_calls;
+    memset(received, 0, sizeof(received));
+    assert(at_socket_recv(tcp, received, sizeof(received)) == 12);
+    assert(!memcmp(received, "on-demand-rx", 12));
+    assert(recvdata_errors_remaining == 0U && recvdata_calls == recvdata_start + 2U);
+    assert(!fake_session_poisoned && !fake_recovery_active);
     assert(at_socket_set_block(tcp, true) == AT_STATUS_OK);
     uint8_t large_ipd[2920]; memset(large_ipd, 0x5a, sizeof(large_ipd));
     const at_device_event_t large_event = {.kind = AT_DEVICE_EVENT_DATA,
@@ -712,6 +729,7 @@ int main(void)
     cipstart_timeout = true;
     assert(at_socket_connect(timed_out, UINT32_C(0xC0000209), 9000) == AT_SOCKET_ERRNO_CONNECTION_RESET);
     assert(reset_count == resets_before_timeout);
+    assert(last_cipstart_timeout > 12000U);
     assert(at_socket_close(timed_out) == AT_SOCKET_ERRNO_NONE);
 
     /* A terminal CIPSEND error means VW553 has already closed the client. The
@@ -742,7 +760,8 @@ int main(void)
     assert(cipsend_busy_remaining == 0U);
     assert(at_socket_close(busy) == AT_SOCKET_ERRNO_NONE);
 
-    /* The caller-selected stream timeout is the only busy deadline. */
+    /* The caller-selected stream timeout bounds backpressure, but SEND BUSY
+     * itself must not invalidate an otherwise connected socket. */
     int busy_bounded = at_socket_create(AT_SOCKET_TYPE_STREAM);
     assert(busy_bounded == (int)AT_SOCKET_FD_BASE);
     assert(at_socket_bind(busy_bounded, UINT32_C(0xC0A80128), 0U) == AT_SOCKET_ERRNO_NONE);
@@ -750,13 +769,13 @@ int main(void)
     assert(at_socket_set_timeout(busy_bounded, 1000, AT_SOCKET_TRANSFER_SEND) == AT_STATUS_OK);
     uint32_t busy_start = now_ms;
     cipsend_busy_remaining = 1000U;
-    assert(at_socket_send(busy_bounded, "busy", 4U) == AT_SOCKET_ERRNO_CONNECTION_RESET);
+    assert(at_socket_send(busy_bounded, "busy", 4U) == AT_SOCKET_ERRNO_AGAIN);
     assert(now_ms - busy_start >= 1000U);
     assert(now_ms - busy_start < 1300U);
     assert(cipsend_busy_remaining > 0U);
     cipsend_busy_remaining = 0U;
     assert(at_socket_close(busy_bounded) == AT_SOCKET_ERRNO_NONE);
-    assert(strcmp(last_command, "AT+CIPCLOSE=0") == 0);
+    assert(strcmp(last_command, "AT+CIPCLOSE=0") == 0 || strcmp(last_command, "AT+CIPSTATE?") == 0);
 
     /* A non-blocking stream reports backpressure immediately instead of
      * spinning on SEND BUSY inside the transport. */

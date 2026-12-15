@@ -37,6 +37,13 @@
 #define AT_EVENT_TASK_STACK     2048U
 #define AT_TASK_PRIORITY        5U
 #define AT_IO_POLL_MS           5U
+/* The RX task owns command timeouts. Give it a small, bounded window to
+ * publish that terminal result before the caller escalates to recovery. */
+#define AT_TXN_COMPLETION_GRACE_MS 250U
+/* Recovery is useless if the caller can overwrite the request while the RX
+ * task still owns it. After quarantining the session, wait for the worker to
+ * publish completion before releasing the caller mutex. */
+#define AT_TXN_QUIESCE_TIMEOUT_MS  1000U
 /* A close URC and its trailing OK can still be in flight when the next host
  * request is queued. Let the parser drain those complete lines before putting
  * a new command on the wire; otherwise one transaction's tail is attributed to
@@ -782,12 +789,6 @@ static void handle_client_result(void)
     at_result_t result;
     if (at_client_take_result(&s_transport.client, &result)) {
         bool expected_boot_ready = s_transport.boot_ready_mode && result == AT_RESULT_RESET;
-        bool connection_timeout =
-            at_uart_policy_payload_timeout_is_connection_level(
-                s_transport.request.payload_length,
-                s_transport.request.prompt_seen,
-                s_transport.request.payload_sent,
-                result == AT_RESULT_TIMEOUT);
         if (result != AT_RESULT_OK && result != AT_RESULT_ERROR && !expected_boot_ready) {
             const char *logged_command =
                 command_is_credential(s_transport.request.command, s_transport.request.command_length) ?
@@ -799,12 +800,14 @@ static void handle_client_result(void)
                           s_transport.request.payload_sent ? 1 : 0,
                           s_transport.request.saw_send_ok ? 1 : 0);
             rx_trace_dump("RX FAIL", (int)result);
-            if (!connection_timeout) {
-                set_poison(result == AT_RESULT_TIMEOUT ? ISR_FAULT_CALLER_TIMEOUT :
-                                                         ISR_FAULT_NOISE);
-            }
+            /* A timeout means the terminal response is unknown. The next
+             * command would have no way to distinguish its own response from
+             * a late trailer of this transaction, so quarantine the session
+             * before any new bytes are transmitted. */
+            set_poison(result == AT_RESULT_TIMEOUT ? ISR_FAULT_CALLER_TIMEOUT :
+                                                     ISR_FAULT_NOISE);
         }
-        if (!expected_boot_ready && !connection_timeout &&
+        if (!expected_boot_ready &&
             !at_uart_policy_payload_result(s_transport.request.payload_length, s_transport.request.prompt_seen,
                                               s_transport.request.payload_sent, s_transport.request.saw_send_ok,
                                               s_transport.request.saw_send_busy,
@@ -1141,6 +1144,13 @@ static int32_t submit_locked(const char *command, size_t length, const void *pay
     if (s_transport.poisoned) {
         return AT_STATUS_IO_ERROR;
     }
+    /* The caller mutex should make this impossible. Keep the invariant
+     * explicit anyway: a request owns the single request slot until its
+     * terminal result has been published by the RX task. */
+    if (s_transport.request_active || at_client_busy(&s_transport.client)) {
+        AT_SUMMARY("AT submit rejected: transaction still owns slot");
+        return AT_STATUS_IO_ERROR;
+    }
     while (xSemaphoreTake(s_transport.result_ready, 0) == pdTRUE) {
     }
     memset(&s_transport.request, 0, sizeof(s_transport.request));
@@ -1162,21 +1172,25 @@ static int32_t submit_locked(const char *command, size_t length, const void *pay
     if (xQueueSend(s_transport.request_queue, &request, 0) != pdPASS) {
         return AT_STATUS_IO_ERROR;
     }
-    uint32_t result_wait_ms = timeout_ms + AT_IO_POLL_MS + 2U;
-    if (payload_length != 0U && wait_prompt) {
-        /* Let the RX/poll task publish AT_RESULT_TIMEOUT first. For CIPSEND
-         * that timeout is connection-level after prompt+payload, and must not
-         * be escalated into a whole-transport poison by this caller-side race. */
-        result_wait_ms += 1000U;
-    }
+    uint32_t result_wait_ms = timeout_ms + AT_TXN_COMPLETION_GRACE_MS;
     if (xSemaphoreTake(s_transport.result_ready,
                        pdMS_TO_TICKS(result_wait_ms)) != pdTRUE) {
         const char *logged_command = command_is_credential(command, length) ?
                                      "AT+credential=<redacted>" : command;
-        AT_SUMMARY("AT transaction timeout cmd=%s wait_prompt=%d payload=%lu timeout=%lums poisoned=%d",
+        AT_SUMMARY("AT caller wait expired cmd=%s wait_prompt=%d payload=%lu timeout=%lums poisoned=%d",
                   logged_command, wait_prompt ? 1 : 0, (unsigned long)payload_length,
                   (unsigned long)timeout_ms, s_transport.poisoned ? 1 : 0);
         set_poison(ISR_FAULT_CALLER_TIMEOUT);
+        /* Do not release the caller mutex while the RX task can still write to
+         * s_transport.request. process_poison() completes the active request
+         * even when it was already removed from the queue. */
+        if (xSemaphoreTake(s_transport.result_ready,
+                           pdMS_TO_TICKS(AT_TXN_QUIESCE_TIMEOUT_MS)) == pdTRUE) {
+            at_result_t ignored;
+            (void)at_client_take_result(&s_transport.client, &ignored);
+        } else {
+            AT_SUMMARY("AT transaction did not quiesce after quarantine; session remains locked");
+        }
         *result = AT_RESULT_TIMEOUT;
         return AT_STATUS_IO_ERROR;
     }

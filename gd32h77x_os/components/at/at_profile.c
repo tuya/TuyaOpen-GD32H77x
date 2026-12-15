@@ -225,7 +225,13 @@ bool at_uart_policy_payload_result(size_t payload_length, bool prompt_seen, bool
                                       bool saw_send_ok, bool saw_send_busy, bool saw_send_fail,
                                       bool final_ok)
 {
-    return !payload_length || !final_ok ||
+    /* Pre-payload reservation lets VW553 reject a full TX queue with
+     * SEND BUSY + OK before emitting '>'. That is a valid flow-control
+     * transaction: no host payload was sent, and the caller will retry the
+     * command without retransmitting the payload over SPI. */
+    bool rejected_before_prompt = !prompt_seen && !payload_sent && saw_send_busy &&
+                                  !saw_send_ok && !saw_send_fail;
+    return !payload_length || !final_ok || rejected_before_prompt ||
            (prompt_seen && payload_sent && (saw_send_ok || saw_send_busy) && !saw_send_fail);
 }
 

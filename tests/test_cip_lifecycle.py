@@ -23,6 +23,7 @@ VENDOR = ROOT.parent / "GD32" / "gd32_os" / "MSDK" / "vw553_at_gateway"
 ATCMD_TCPIP = VENDOR / "atcmd" / "atcmd_tcpip.c"
 ATCMD_TCPIP_H = VENDOR / "atcmd" / "atcmd_tcpip.h"
 SOCKET_BACKEND = ROOT / "gd32h77x_os" / "components" / "at" / "at_socket.c"
+AT_SESSION = ROOT / "gd32h77x_os" / "components" / "at" / "at_session.c"
 NETWORK_TKL = ROOT / "tuyaos" / "tuyaos_adapter" / "src" / "system" / "tkl_network.c"
 WIFI_TKL = ROOT / "tuyaos" / "tuyaos_adapter" / "src" / "driver" / "tkl_wifi.c"
 AT_DEVICE = ROOT / "gd32h77x_os" / "components" / "at" / "at_device.c"
@@ -64,12 +65,24 @@ def main() -> int:
         failures.append("stream CIPSEND chunks do not use the VW553 4096-byte limit")
     if "mark_stream_send_failed" not in backend:
         failures.append("terminal CIPSEND failure does not invalidate the logical socket")
-    if "leaving AT running" not in backend:
-        failures.append("missing explicit no-reset CIPSTART timeout decision")
+    if "session recovery required" not in backend or "quarantined the session" not in backend:
+        failures.append("CIPSTART timeout does not hand ownership back to session recovery")
     if "listener stop deferred" not in backend:
         failures.append("H77 leaks a listener slot when its stop AT times out")
     if "ap_listener_invalid" not in backend or "AP vif switch invalidated" not in backend:
         failures.append("H77 does not release AP listeners locally on the vif switch")
+
+    session = AT_SESSION.read_text(errors="replace")
+    if "command_timeout_is_connection_level" in session:
+        failures.append("AT timeout is still treated as a recoverable per-socket event")
+    if "transaction still owns slot" not in session:
+        failures.append("AT session does not enforce single-request ownership")
+    if "AT caller wait expired" not in session or "AT_TXN_QUIESCE_TIMEOUT_MS" not in session:
+        failures.append("AT caller timeout does not wait for transaction quiescence")
+    if "set_poison(result == AT_RESULT_TIMEOUT" not in session:
+        failures.append("AT command timeout does not quarantine unknown terminal state")
+    if "#define SEND_BUSY_DEADLINE_MS 15000U" not in backend:
+        failures.append("H77 lacks a bounded SEND BUSY fallback deadline")
 
     if "s_ap_teardown" not in backend or "peer == UINT32_MAX" not in backend:
         failures.append("AT socket does not gate AP-teardown broadcasts")
@@ -113,6 +126,14 @@ def main() -> int:
         failures.append("client TX errors are still hidden from the host close-event path")
     if 'cip_info_cli_free_reason(idx, "TX_ERROR")' not in atcmd_tcpip:
         failures.append("TCP TX_ERROR does not emit a close event")
+    if "#define CIP_TX_SEND_QUANTUM           1024U" not in atcmd_tcpip:
+        failures.append("VW553 TX queue does not use bounded lwIP send quanta")
+    if "length > CIP_TX_SEND_QUANTUM ? CIP_TX_SEND_QUANTUM : length" not in atcmd_tcpip:
+        failures.append("VW553 nonblocking TCP send still submits whole 4 KiB frames")
+    if "#define CIP_TX_STALL_TIMEOUT_MS       10000U" not in atcmd_tcpip:
+        failures.append("VW553 lacks a bounded no-progress TX watchdog")
+    if "TXQ_STALL" not in atcmd_tcpip:
+        failures.append("VW553 does not report a terminal TX stall")
     if not re.search(r"#define MAX_SERVER_NUM\s+4\b", atcmd_tcpip_h):
         failures.append("AT server slots were not widened for the AP->LAN overlap")
     if "struct timeval tv = {12, 0};" not in atcmd_tcpip:

@@ -101,6 +101,8 @@ static void replies_payloads_and_tx_are_bounded(void)
     assert(at_uart_policy_payload_result(8U, true, true, true, false, false, true));
     assert(at_uart_policy_payload_result(8U, true, true, false, true, false, true));
     assert(!at_uart_policy_payload_result(8U, true, false, true, false, false, true));
+    assert(at_uart_policy_payload_result(8U, false, false, false, true, false, true));
+    assert(!at_uart_policy_payload_result(8U, false, false, false, false, false, true));
     assert(!at_uart_policy_payload_result(8U, true, true, false, false, false, true));
     assert(!at_uart_policy_payload_result(8U, true, true, true, false, true, true));
     assert(at_uart_policy_payload_timeout_is_connection_level(8U, true, true, true));
