@@ -44,6 +44,14 @@ Each request has one response policy selected when the command begins:
 - `AT_RESPONSE_CLOSE`: CIPCLOSE must report the expected close result.
 - `AT_RESPONSE_SEND_RESULT`: CIPSEND must report `SEND OK` or `SEND BUSY`.
 
+For blocking TCP writes, all chunks and retries in one socket send share
+the caller timeout, capped at 10 seconds. The default is 6 seconds.
+Each CIPSEND RPC is limited to 3 seconds or the remaining budget, whichever
+is shorter. A zero timeout permits one RPC without retry. Nonblocking calls
+return EAGAIN on SEND BUSY. SEND OK confirms queue admission, not remote
+TCP acknowledgement. A partial write returns the number of bytes admitted.
+Callers making multiple socket sends must track their overall deadline.
+
 Lines arriving after the previous terminal result are never captured into the
 next request. The session also requires a short RX-quiet window before sending
 a new command, so a late close URC and its trailing `OK` can be drained first.

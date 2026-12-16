@@ -77,6 +77,9 @@ static bool cipstart_timeout;
 static bool cipsend_timeout;
 static bool cipsend_terminal_error;
 static unsigned cipsend_busy_remaining;
+static uint32_t last_busy_timeout;
+static uint32_t send_delay_once;
+static uint32_t last_send_budget;
 static bool fail_state_query;
 static bool remote_retired;
 static int remote_id, remote_fd;
@@ -262,7 +265,12 @@ at_status_t at_device_execute(const at_request_t *request, at_result_t *result)
     }
     if (!strncmp(last_command, "AT+CIPSEND=", 11)) {
         ++send_count;
+        assert(request->timeout_ms > 0 && request->timeout_ms <= 3000U);
+        last_send_budget = request->timeout_ms;
+        now_ms += send_delay_once;
+        send_delay_once = 0U;
         if (cipsend_busy_remaining != 0U) {
+            last_busy_timeout = request->timeout_ms;
             --cipsend_busy_remaining;
             reply_set(request, "SEND BUSY\r\nOK\r\n");
             return AT_STATUS_OK;
@@ -766,13 +774,42 @@ int main(void)
     assert(busy_bounded == (int)AT_SOCKET_FD_BASE);
     assert(at_socket_bind(busy_bounded, UINT32_C(0xC0A80128), 0U) == AT_SOCKET_ERRNO_NONE);
     assert(at_socket_connect(busy_bounded, UINT32_C(0xC0000209), 9000) == AT_SOCKET_ERRNO_NONE);
+    uint32_t policy_start = now_ms;
+    cipsend_busy_remaining = 1000U;
+    assert(at_socket_send(busy_bounded, "busy", 4U) == AT_SOCKET_ERRNO_AGAIN);
+    assert(now_ms - policy_start == 6000U);
+    assert(at_socket_set_timeout(busy_bounded, 10000000, AT_SOCKET_TRANSFER_SEND) == AT_STATUS_OK);
+    policy_start = now_ms;
+    assert(at_socket_send(busy_bounded, "busy", 4U) == AT_SOCKET_ERRNO_AGAIN);
+    assert(now_ms - policy_start == 10000U);
+    cipsend_busy_remaining = 0U;
+    assert(at_socket_send(busy_bounded, "ok", 2U) == 2);
+    assert(last_send_budget == 3000U);
+
+    /* A short write must preserve the first chunk and never restart the clock. */
+    assert(at_socket_set_timeout(busy_bounded, 1000, AT_SOCKET_TRANSFER_SEND) == AT_STATUS_OK);
+    send_delay_once = 700U;
+    assert(at_socket_send(busy_bounded, large_tx, sizeof(large_tx)) == (int)sizeof(large_tx));
+    assert(last_send_budget == 300U);
+    send_delay_once = 1000U;
+    unsigned count_before_partial = send_count;
+    assert(at_socket_send(busy_bounded, large_tx, sizeof(large_tx)) == 2048);
+    assert(send_count == count_before_partial + 1U);
+    assert(at_socket_set_timeout(busy_bounded, 0, AT_SOCKET_TRANSFER_SEND) == AT_STATUS_OK);
+    assert(at_socket_send(busy_bounded, large_tx, sizeof(large_tx)) == 2048);
+    assert(send_count == count_before_partial + 2U);
     assert(at_socket_set_timeout(busy_bounded, 1000, AT_SOCKET_TRANSFER_SEND) == AT_STATUS_OK);
     uint32_t busy_start = now_ms;
     cipsend_busy_remaining = 1000U;
     assert(at_socket_send(busy_bounded, "busy", 4U) == AT_SOCKET_ERRNO_AGAIN);
-    assert(now_ms - busy_start >= 1000U);
-    assert(now_ms - busy_start < 1300U);
+    assert(now_ms - busy_start == 1000U);
+    assert(last_busy_timeout > 0U && last_busy_timeout <= 160U);
     assert(cipsend_busy_remaining > 0U);
+    assert(at_socket_set_timeout(busy_bounded, 980, AT_SOCKET_TRANSFER_SEND) == AT_STATUS_OK);
+    busy_start = now_ms;
+    assert(at_socket_send(busy_bounded, "busy", 4U) == AT_SOCKET_ERRNO_AGAIN);
+    assert(now_ms - busy_start == 980U);
+    assert(last_busy_timeout >= 50U);
     cipsend_busy_remaining = 0U;
     assert(at_socket_close(busy_bounded) == AT_SOCKET_ERRNO_NONE);
     assert(strcmp(last_command, "AT+CIPCLOSE=0") == 0 || strcmp(last_command, "AT+CIPSTATE?") == 0);

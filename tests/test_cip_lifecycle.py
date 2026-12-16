@@ -81,7 +81,7 @@ def main() -> int:
         failures.append("AT caller timeout does not wait for transaction quiescence")
     if "set_poison(result == AT_RESULT_TIMEOUT" not in session:
         failures.append("AT command timeout does not quarantine unknown terminal state")
-    if "#define SEND_BUSY_DEADLINE_MS 15000U" not in backend:
+    if "#define SEND_BUSY_DEADLINE_MS 10000U" not in backend:
         failures.append("H77 lacks a bounded SEND BUSY fallback deadline")
 
     if "s_ap_teardown" not in backend or "peer == UINT32_MAX" not in backend:
@@ -130,7 +130,7 @@ def main() -> int:
         failures.append("VW553 TX queue does not use bounded lwIP send quanta")
     if "length > CIP_TX_SEND_QUANTUM ? CIP_TX_SEND_QUANTUM : length" not in atcmd_tcpip:
         failures.append("VW553 nonblocking TCP send still submits whole 4 KiB frames")
-    if "#define CIP_TX_STALL_TIMEOUT_MS       10000U" not in atcmd_tcpip:
+    if "#define CIP_TX_STALL_TIMEOUT_MS       GATEWAY_TX_IDLE_MS" not in atcmd_tcpip:
         failures.append("VW553 lacks a bounded no-progress TX watchdog")
     if "TXQ_STALL" not in atcmd_tcpip:
         failures.append("VW553 does not report a terminal TX stall")

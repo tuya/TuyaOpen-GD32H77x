@@ -52,10 +52,10 @@ static void at_socket_sleep(uint32_t milliseconds)
 }
 #define RPC_TIMEOUT_MS 10000U
 #define CIPSTART_TIMEOUT_MS 15000U
-#define DEFAULT_SEND_TIMEOUT_MS 60000U
-/* VW553 closes a socket after 5 s without TX byte progress. Keep a host-side
- * fallback so a missing close event cannot hold one send for a full minute. */
-#define SEND_BUSY_DEADLINE_MS 15000U
+/* Allow for VW553's 8 s maximum recovery interval and close notification. */
+#define SEND_BUSY_DEADLINE_MS 10000U
+#define DEFAULT_SEND_TIMEOUT_MS 6000U
+#define SEND_RPC_TIMEOUT_MS 3000U
 #define DNS_TIMEOUT_MS 20000U
 #define DNS_RETRY_TIMEOUT_MS 5000U
 #define DNS_RETRY_COUNT 3U
@@ -1271,8 +1271,13 @@ at_socket_errno_t at_socket_connect(int fd, uint32_t addr, uint16_t port)
     return AT_SOCKET_ERRNO_NONE;
 }
 
+typedef struct {
+    uint32_t start;
+    uint32_t budget;
+} send_window_t;
+
 static int send_common(int fd, const void *buf, uint32_t length, bool explicit_peer,
-                       uint32_t peer, uint16_t port, bool queueable);
+                       uint32_t peer, uint16_t port, bool queueable, const send_window_t *parent);
 static int start_server(at_socket_type_t type, uint16_t port, uint32_t *listener_generation);
 
 static bool stream_tx_take(stream_tx_job_t *job)
@@ -1310,7 +1315,7 @@ static bool stream_tx_process_one(void)
     stream_tx_job_t job;
     if (!stream_tx_take(&job)) return false;
     if (stream_tx_job_connection_valid(&job)) {
-        int result = send_common(job.fd, job.data, job.length, false, 0U, 0U, false);
+        int result = send_common(job.fd, job.data, job.length, false, 0U, 0U, false, NULL);
         if (result != (int)job.length) {
             ++s_stream_tx_drop_jobs;
             s_stream_tx_drop_bytes += job.length;
@@ -1460,7 +1465,7 @@ void at_socket_test_stream_tx_drain(void)
 #endif
 
 static int send_common(int fd, const void *buf, uint32_t length, bool explicit_peer,
-                       uint32_t peer, uint16_t port, bool queueable)
+                       uint32_t peer, uint16_t port, bool queueable, const send_window_t *parent)
 {
     if (s_wifi_join_active) return fail_with(AT_SOCKET_ERRNO_NETWORK_DOWN);
     /* The AP provisioning path may queue one final discovery broadcast after
@@ -1497,13 +1502,20 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
                fd, (unsigned)length, (int)queued);
         return fail_with(queued);
     }
+    /* A single blocking send owns the budget, including all TCP chunks. */
+    uint32_t requested_timeout = slot.send_timeout < 0 ? DEFAULT_SEND_TIMEOUT_MS : (uint32_t)slot.send_timeout;
+    uint32_t budget = parent ? parent->budget :
+                      (requested_timeout < SEND_BUSY_DEADLINE_MS ? requested_timeout : SEND_BUSY_DEADLINE_MS);
+    uint32_t send_start = parent ? parent->start : at_socket_now_ms();
     uint32_t stream_chunk_size = s_max_send < STREAM_TX_CHUNK_SIZE ? s_max_send : STREAM_TX_CHUNK_SIZE;
     if (slot.type == AT_SOCKET_TYPE_STREAM && length > stream_chunk_size) {
+        const send_window_t window = {send_start, budget};
         uint32_t sent = 0U;
         while (sent < length) {
+            if (sent && at_socket_now_ms() - send_start >= budget) break;
             uint32_t chunk = length - sent;
             if (chunk > stream_chunk_size) chunk = stream_chunk_size;
-            int result = send_common(fd, (const uint8_t *)buf + sent, chunk, false, 0U, 0U, false);
+            int result = send_common(fd, (const uint8_t *)buf + sent, chunk, false, 0U, 0U, false, &window);
             if (result <= 0) return sent ? (int)sent : result;
             sent += (uint32_t)result;
         }
@@ -1547,20 +1559,24 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
         return fail_with(AT_SOCKET_ERRNO_NOT_CONNECTED);
     }
     char reply[256]; size_t reply_length = 0;
-    uint32_t requested_timeout = slot.send_timeout < 0 ? DEFAULT_SEND_TIMEOUT_MS :
-                                  (uint32_t)slot.send_timeout;
-    /* SEND BUSY is a flow-control response, not evidence that the socket is
-     * dead. Keep each AT command bounded, but let a blocking send spend its
-     * caller-visible timeout waiting for downstream queue capacity. */
-    uint32_t command_timeout = requested_timeout < RPC_TIMEOUT_MS ?
-                               requested_timeout : RPC_TIMEOUT_MS;
-    if (!command_timeout) command_timeout = RPC_TIMEOUT_MS;
-    uint32_t send_start = at_socket_now_ms();
     int32_t status = AT_STATUS_OK;
     uint8_t send_fail_retries = 0U;
     uint32_t send_busy_retries = 0U;
     bool reopened_listener = false;
     for (;;) {
+        uint32_t elapsed = at_socket_now_ms() - send_start;
+        /* A zero timeout allows one attempt, never an unbounded retry. */
+        if (elapsed >= budget && (budget || send_busy_retries || send_fail_retries || reopened_listener)) {
+            return fail_with(AT_SOCKET_ERRNO_AGAIN);
+        }
+        uint32_t remaining = budget ? budget - elapsed : SEND_RPC_TIMEOUT_MS;
+        /* Do not start another prompt/payload exchange in the last 50 ms
+         * after backpressure. Expiring mid-command can disrupt the next socket. */
+        if (send_busy_retries && remaining < 50U) {
+            at_socket_sleep(remaining);
+            return fail_with(AT_SOCKET_ERRNO_AGAIN);
+        }
+        uint32_t command_timeout = remaining < SEND_RPC_TIMEOUT_MS ? remaining : SEND_RPC_TIMEOUT_MS;
         reply_length = 0U;
         reply[0] = '\0';
         status = run_at_with_timeout(command, buf, length, true, reply, sizeof(reply), &reply_length,
@@ -1607,7 +1623,7 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
                         (unsigned long)send_busy_retries);
                 return fail_with(AT_SOCKET_ERRNO_AGAIN);
             }
-            if (busy_elapsed >= requested_timeout) {
+            if (busy_elapsed >= budget) {
                 AT_WARN("socket send busy caller deadline fd=%d remote=%d len=%u elapsed=%lums retries=%lu",
                         fd, slot.remote_id, (unsigned)length, (unsigned long)busy_elapsed,
                         (unsigned long)send_busy_retries);
@@ -1622,7 +1638,8 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
                 busy_delay_ms = 10U << shift;
                 if (busy_delay_ms > 160U) busy_delay_ms = 160U;
             }
-            at_socket_sleep(busy_delay_ms);
+            remaining = budget - busy_elapsed;
+            at_socket_sleep(busy_delay_ms < remaining ? busy_delay_ms : remaining);
             continue;
         }
         /* A UDP listener created while the module was still in SoftAP mode
@@ -1665,7 +1682,10 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
         AT_SUMMARY("socket send SEND FAIL, retry=%u/%u delay=%lums fd=%d remote=%d len=%u",
                       (unsigned)send_fail_retries, (unsigned)SEND_FAIL_RETRY_COUNT,
                       (unsigned long)delay_ms, fd, slot.remote_id, (unsigned)length);
-        at_socket_sleep(delay_ms);
+        elapsed = at_socket_now_ms() - send_start;
+        if (elapsed >= budget) return fail_with(AT_SOCKET_ERRNO_AGAIN);
+        remaining = budget - elapsed;
+        at_socket_sleep(delay_ms < remaining ? delay_ms : remaining);
     }
     uint32_t send_elapsed = at_socket_now_ms() - send_start;
     if (send_elapsed >= 500U) {
@@ -1692,11 +1712,11 @@ static int send_common(int fd, const void *buf, uint32_t length, bool explicit_p
 }
 
 int at_socket_send(int fd, const void *buf, uint32_t length)
-{ return send_common(fd, buf, length, false, 0U, 0U, true); }
+{ return send_common(fd, buf, length, false, 0U, 0U, true, NULL); }
 int at_socket_sendto(int fd, const void *buf, uint32_t length, uint32_t addr, uint16_t port)
 {
     if (port == 0U) return fail_with(AT_SOCKET_ERRNO_INVALID);
-    return send_common(fd, buf, length, true, addr, port, false);
+    return send_common(fd, buf, length, true, addr, port, false, NULL);
 }
 
 at_socket_errno_t at_socket_close(int fd)
