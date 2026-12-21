@@ -9,7 +9,7 @@ import unittest
 
 
 PLATFORM = Path(__file__).resolve().parents[1]
-ROOT = PLATFORM.parents[1]
+FIXTURES = PLATFORM / "tests" / "fixtures"
 SPEC = importlib.util.spec_from_file_location(
     "gd32h77x_platform_config_under_test", PLATFORM / "platform_config.py")
 platform_config = importlib.util.module_from_spec(SPEC)
@@ -18,10 +18,10 @@ SPEC.loader.exec_module(platform_config)
 
 class PlatformConfigTests(unittest.TestCase):
 
-    def test_desk_buddy_routes_and_early_power_hold(self):
+    def test_spi_console_routes_and_early_power_hold(self):
         values = platform_config.resolve_config(
-            PLATFORM, "GD32H779IW",
-            ROOT / "boards/GD32H77X/GD32H779I_DESK_BUDDY/platform_config/gd32h77x.config")
+            PLATFORM, "GD32H77EIW",
+            FIXTURES / "octal_spi.config")
         bindings = platform_config.hardware_bindings_from_config(values)
         expected = {
             "GD32H77X_CONSOLE_USART": "USART0",
@@ -40,10 +40,10 @@ class PlatformConfigTests(unittest.TestCase):
         values["CONFIG_ENABLE_GD32H77X_POWER_HOLD_ACTIVE_HIGH"] = "n"
         self.assertEqual(platform_config.hardware_bindings_from_config(values)["GD32H77X_POWER_HOLD_LEVEL"], "0")
 
-    def test_h77ei_desk_buddy_octal_psram_routes(self):
+    def test_h77ei_octal_psram_routes(self):
         values = platform_config.resolve_config(
             PLATFORM, "GD32H77EIW",
-            ROOT / "boards/GD32H77X/GD32H77EI_DESK_BUDDY/platform_config/gd32h77x.config")
+            FIXTURES / "octal_spi.config")
         bindings = platform_config.hardware_bindings_from_config(values)
         self.assertEqual(values["CONFIG_GD32H77X_PSRAM_PROFILE"], "APS6408L-3OBM")
         self.assertEqual(values["CONFIG_GD32H77X_PSRAM_CLOCK_HZ"], "75000000")
@@ -70,7 +70,7 @@ class PlatformConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same GPIO pin"):
             platform_config.hardware_bindings_from_config(values)
 
-    def test_start_keeps_hardware_spi_default(self):
+    def test_spi_mosi_route(self):
         values = self.spi_values()
         bindings = platform_config.hardware_bindings_from_config(values)
         self.assertEqual(bindings["AT_SPI_MOSI_AF"], "GPIO_AF_5")
@@ -80,7 +80,7 @@ class PlatformConfigTests(unittest.TestCase):
     def spi_values(self):
         return platform_config.resolve_config(
             PLATFORM, "GD32H779VW",
-            ROOT / "boards/GD32H77X/GD32H779V_START/platform_config/gd32h77x.config")
+            FIXTURES / "spi.config")
 
     def test_spi_routes_derive_controller_clock_and_dma(self):
         bindings = platform_config.hardware_bindings_from_config(self.spi_values())
@@ -156,7 +156,7 @@ class PlatformConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="gd32h77x-config-test-") as tmp:
             out = Path(tmp)
             values = platform_config.write_outputs(
-                PLATFORM, "GD32H779VW", "GD32H779V_START", out)
+                PLATFORM, "GD32H779VW", "TEST_BOARD", out)
             header = (out / "include/gd32h77x_config.h").read_text()
             cmake = (out / "gd32h77x_config.cmake").read_text()
             self.assertIn('#define GD32H77X_CONFIG_CHIP "GD32H779VW"', header)
@@ -219,7 +219,7 @@ class PlatformConfigTests(unittest.TestCase):
                 encoding="utf-8")
             out = Path(tmp) / "out"
             platform_config.write_outputs(
-                PLATFORM, "GD32H779IW", "GD32H779I_DESK_BUDDY", out,
+                PLATFORM, "GD32H77EIW", "TEST_BOARD", out,
                 project_config)
             cmake = (out / "gd32h77x_config.cmake").read_text()
             header = (out / "include/gd32h77x_config.h").read_text()
@@ -305,10 +305,8 @@ class PlatformConfigTests(unittest.TestCase):
             platform_config.resolve_config(PLATFORM, "GD32H77UNKNOWN")
 
 
-    def test_desk_buddy_psram_bindings(self):
-        values = platform_config.resolve_config(
-            PLATFORM, "GD32H779IW",
-            ROOT / "boards/GD32H77X/GD32H779I_DESK_BUDDY/platform_config/gd32h77x.config")
+    def test_quad_psram_bindings(self):
+        values = platform_config.resolve_config(PLATFORM, "GD32H779IW", FIXTURES / "quad.config")
         self.assertEqual(values["CONFIG_GD32H77X_PSRAM_ACCESS_INDIRECT"], "n")
         self.assertEqual(values["CONFIG_GD32H77X_PSRAM_ACCESS_MAPPED"], "y")
         bindings = platform_config.hardware_bindings_from_config(values)
@@ -338,10 +336,10 @@ class PlatformConfigTests(unittest.TestCase):
         for key, expected_value in expected.items():
             self.assertEqual(bindings[key], expected_value, key)
 
-    def test_h77ei_desk_buddy_eight_line_psram_bindings(self):
+    def test_h77ei_eight_line_psram_bindings(self):
         values = platform_config.resolve_config(
             PLATFORM, "GD32H77EIW",
-            ROOT / "boards/GD32H77X/GD32H77EI_DESK_BUDDY/platform_config/gd32h77x.config")
+            FIXTURES / "octal_spi.config")
         bindings = platform_config.hardware_bindings_from_config(values)
         expected = {
             "GD32H77X_PSRAM_OCTAL": "1",
@@ -382,23 +380,23 @@ class PlatformConfigTests(unittest.TestCase):
     def test_eight_line_psram_requires_dqs(self):
         values = platform_config.resolve_config(
             PLATFORM, "GD32H77EIW",
-            ROOT / "boards/GD32H77X/GD32H77EI_DESK_BUDDY/platform_config/gd32h77x.config")
+            FIXTURES / "octal_spi.config")
         values["CONFIG_GD32H77X_PSRAM_DQS_PIN"] = ""
         with self.assertRaisesRegex(ValueError, "PSRAM DQS pin must not be empty"):
             platform_config.hardware_bindings_from_config(values)
 
     def test_psram_rejects_unverified_route(self):
         values = platform_config.resolve_config(
-            PLATFORM, "GD32H779IW",
-            ROOT / "boards/GD32H77X/GD32H779I_DESK_BUDDY/platform_config/gd32h77x.config")
+            PLATFORM, "GD32H77EIW",
+            FIXTURES / "octal_spi.config")
         values["CONFIG_GD32H77X_PSRAM_CS_PIN"] = "PE10"
         with self.assertRaisesRegex(ValueError, "unsupported route"):
             platform_config.hardware_bindings_from_config(values)
 
     def test_psram_rejects_heap_outside_capacity(self):
         values = platform_config.resolve_config(
-            PLATFORM, "GD32H779IW",
-            ROOT / "boards/GD32H77X/GD32H779I_DESK_BUDDY/platform_config/gd32h77x.config")
+            PLATFORM, "GD32H77EIW",
+            FIXTURES / "octal_spi.config")
         values["CONFIG_GD32H77X_PSRAM_HEAP_SIZE_KB"] = "8192"
         with self.assertRaisesRegex(ValueError, "exceeds configured PSRAM capacity"):
             platform_config.hardware_bindings_from_config(values)
@@ -411,8 +409,8 @@ class PlatformConfigTests(unittest.TestCase):
 
     def test_psram_pc2_c_conflicts_with_at_pc2(self):
         values = platform_config.resolve_config(
-            PLATFORM, "GD32H779IW",
-            ROOT / "boards/GD32H77X/GD32H779I_DESK_BUDDY/platform_config/gd32h77x.config")
+            PLATFORM, "GD32H77EIW",
+            FIXTURES / "octal_spi.config")
         values["CONFIG_GD32H77X_AT_SPI_MOSI"] = "PC1"
         values["CONFIG_GD32H77X_AT_SPI_MISO"] = "PC2"
         values["CONFIG_GD32H77X_PSRAM_IO2_PIN"] = "PC2_C"

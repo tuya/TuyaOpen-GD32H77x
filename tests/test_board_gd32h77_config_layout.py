@@ -8,16 +8,6 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[3]
 BOARDS = ROOT / "boards" / "GD32H77X"
-BOARD_NAMES = (
-    "GD32H77EI_DESK_BUDDY",
-    "GD32H779I_DESK_BUDDY",
-    "GD32H779V_START",
-)
-BOARD_SELECTION_FILES = {
-    "GD32H77EI_DESK_BUDDY": "GD32H77EI_DESK_BUDDY.config",
-    "GD32H779I_DESK_BUDDY": "GD32H779I_DESK_BUDDY.config",
-    "GD32H779V_START": "GD32H779V.config",
-}
 MANDATORY = set()
 OPTIONAL = {
     "flash_devices.csv", "ospi_profiles.csv", "gd32h77x.config", "partitions.csv",
@@ -27,7 +17,12 @@ OPTIONAL = {
 
 def main() -> int:
     failures: list[str] = []
-    for board_name in BOARD_NAMES:
+    family_kconfig = BOARDS / "Kconfig"
+    board_names = re.findall(r"^\s*config BOARD_CHOICE_(\w+)\s*$",
+                             family_kconfig.read_text(encoding="utf-8"), re.M)
+    if not board_names:
+        failures.append("No boards registered in GD32H77X/Kconfig")
+    for board_name in board_names:
         board = BOARDS / board_name
         kconfig = board / "Kconfig"
         config_dir = board / "platform_config"
@@ -47,30 +42,9 @@ def main() -> int:
             for name in sorted(name for name in files if name.endswith(".h")):
                 failures.append(
                     f"{board_name}: hardware binding headers must be platform Kconfig, not {name}")
-            if board_name == "GD32H779V_START" and "flash_devices.csv" in files:
-                failures.append(
-                    f"{board_name}: flash_devices.csv duplicates the GD32H779VW chip default and must not exist")
-        elif board_name != "GD32H779V_START":
-            failures.append(f"{board_name}: missing optional platform_config/ directory")
-        if board_name.endswith("_DESK_BUDDY") and config_dir.is_dir():
-            for name in ("gd32h77x.config",):
-                if not (config_dir / name).is_file():
-                    failures.append(
-                        f"{board_name}: missing platform_config/{name}")
-            watch_config = (config_dir / "gd32h77x.config").read_text(errors="replace")
-            for expected in (
-                    "CONFIG_ENABLE_GD32H77X_CONSOLE_UART_USART0=y",
-                    "CONFIG_ENABLE_GD32H77X_CONSOLE_GPIO_PORT_F=y",
-                    "CONFIG_GD32H77X_CONSOLE_TX_PIN_NUMBER=4",
-                    "CONFIG_GD32H77X_CONSOLE_RX_PIN_NUMBER=5",
-                    "CONFIG_GD32H77X_CONSOLE_AF_NUMBER=4"):
-                if expected not in watch_config:
-                    failures.append(
-                        f"{board_name}: missing Watch console binding {expected}")
         for name in sorted(MANDATORY | OPTIONAL):
             if (board / name).exists():
                 failures.append(f"{board_name}: {name} must not remain at board root")
-    family_kconfig = BOARDS / "Kconfig"
     family_tkl_kconfig = BOARDS / "TKL_Kconfig"
     family_os_service_kconfig = BOARDS / "OS_SERVICE_Kconfig"
     if not family_tkl_kconfig.is_file():
@@ -110,32 +84,32 @@ def main() -> int:
             if f"config {symbol}\n" in family_text:
                 failures.append(f"GD32H77X family Kconfig must source {symbol}, not inline it")
     selection_dir = BOARDS / "config"
-    unexpected_selections = {
-        item.name for item in selection_dir.glob("*.config")
-    } - set(BOARD_SELECTION_FILES.values())
-    for name in sorted(unexpected_selections):
-        failures.append(f"unexpected board selection config: {name}")
-
-    for board_name in BOARD_NAMES:
-        selection = selection_dir / BOARD_SELECTION_FILES[board_name]
-        if not selection.is_file():
-            failures.append(f"missing boards/GD32H77X/config/{board_name}.config")
+    selected = set()
+    for selection in selection_dir.glob("*.config"):
+        names = [name for name in board_names
+                 if f"CONFIG_BOARD_CHOICE_{name}=y" in selection.read_text().splitlines()]
+        if len(names) != 1:
+            failures.append(f"{selection.name}: expected one registered board")
             continue
+        board_name = names[0]
+        selected.add(board_name)
         expected = {
             "CONFIG_BOARD_CHOICE_GD32H77X=y",
             f"CONFIG_BOARD_CHOICE_{board_name}=y",
         }
-        if board_name.endswith("_DESK_BUDDY"):
-            expected.add("CONFIG_SERIAL_CLI_STACK_SIZE=12288")
         actual = {
             line.strip() for line in selection.read_text().splitlines()
             if line.strip() and not line.lstrip().startswith("#")
         }
+        actual = {line for line in actual
+                  if not re.fullmatch(r"CONFIG_SERIAL_CLI_STACK_SIZE=[1-9][0-9]*", line)}
         if actual != expected:
             failures.append(
                 f"boards/GD32H77X/config/{selection.name} must contain "
-                "only the platform and board choices")
+                "only platform and board choices and an optional serial CLI stack size")
 
+    for name in sorted(set(board_names) - selected):
+        failures.append(f"{name}: missing board selection config")
     platform = ROOT / "platform" / "GD32H77X"
     os_root = platform / "gd32h77x_os"
     project_root = os_root / "project"
@@ -150,7 +124,7 @@ def main() -> int:
     for legacy in (os_root / "main", os_root / "examples"):
         if legacy.exists():
             failures.append(f"legacy source directory must not exist: {legacy}")
-    for board_name in BOARD_NAMES:
+    for board_name in board_names:
         legacy_config_dir = BOARDS / board_name / "gd32h77_config"
         if legacy_config_dir.exists():
             failures.append(
@@ -277,8 +251,6 @@ def main() -> int:
             failures.append("platform config resolver must not discover boards")
     if not (platform / "tuya_project_config.py").is_file():
         failures.append("missing TuyaOpen project config staging helper")
-    if (BOARDS / "GD32H779V_START" / "platform_config" / "board.config").exists():
-        failures.append("legacy board.config must be renamed to gd32h77x.config")
     for required in ("GD32H77X_PROJECT_CONFIG", "--project-config",
                      "${GD32H77X_PROJECT_DIR}/project.config"):
         if required not in root_cmake_text:

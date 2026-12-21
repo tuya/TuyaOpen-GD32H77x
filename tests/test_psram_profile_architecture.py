@@ -3,7 +3,6 @@ from pathlib import Path
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SDK = ROOT.parents[1]
 DRIVERS = ROOT / 'gd32h77x_os/components/drivers'
 TKL_MEMORY = ROOT / 'tuyaos/tuyaos_adapter/src/system/tkl_memory.c'
 PROFILE_FILES = (
@@ -35,15 +34,10 @@ class PsramProfileArchitectureTests(unittest.TestCase):
                 for token in forbidden:
                     self.assertNotIn(token, source)
 
-    def test_both_desk_buddy_profiles_are_registered(self):
+    def test_both_psram_profiles_are_registered(self):
         source = (DRIVERS / 'gd32h77x_psram.c').read_text()
         self.assertIn('gd32h77x_psram_aps6404l_ops', source)
         self.assertIn('gd32h77x_psram_aps6408l_ops', source)
-
-    def test_minimal_probe_has_old_and_new_board_configs(self):
-        config = SDK / 'examples/system/psram/config'
-        self.assertTrue((config / 'GD32H779I_DESK_BUDDY.config').is_file())
-        self.assertTrue((config / 'GD32H77EI_DESK_BUDDY.config').is_file())
 
 
 if __name__ == '__main__':

@@ -9,8 +9,7 @@ import unittest
 
 import linker_template
 
-ROOT = Path(__file__).resolve().parents[3]
-PLATFORM = ROOT / "platform" / "GD32H77X"
+PLATFORM = Path(__file__).resolve().parents[1]
 SCRIPT = PLATFORM / "gd32h77x_os/tools/firmware/resolve_memory_layout.py"
 DEFAULT_PARTITIONS = PLATFORM / "gd32h77x_os" / "chips" / "GD32H77DIW" / "partitions.csv"
 DEFAULT_DEVICES = PLATFORM / "gd32h77x_os" / "chips" / "GD32H77DIW" / "flash_devices.csv"
@@ -95,8 +94,8 @@ class MemoryLayoutResolverTests(unittest.TestCase):
 
     def test_h77e_chip_default_keeps_dual_slot_ota(self):
         manifest = resolver.resolve_build_layout(
-            _params(ROOT, "GD32H77EIW", "GD32H77EI_DESK_BUDDY"),
-            platform_root=PLATFORM, boards_root=ROOT / "boards")
+            _params(FIXTURE_BOARDS.parent, "GD32H77EIW", "DEFAULT_LAYOUT"),
+            platform_root=PLATFORM, boards_root=FIXTURE_BOARDS)
         layout = manifest["layout"]
         self.assertEqual(layout["flash_image"]["vector_partition"], "primary")
         self.assertEqual(layout["flash_image"]["start_address"], 0x08000000)
@@ -126,8 +125,8 @@ class MemoryLayoutResolverTests(unittest.TestCase):
 
     def test_h779_start_keeps_ecnvm_tail_for_runtime_kv(self):
         manifest = resolver.resolve_build_layout(
-            _params(ROOT, "GD32H779VW", "GD32H779V_START"),
-            platform_root=PLATFORM, boards_root=ROOT / "boards")
+            _params(FIXTURE_BOARDS.parent, "GD32H779VW", "DEFAULT_LAYOUT"),
+            platform_root=PLATFORM, boards_root=FIXTURE_BOARDS)
         layout = manifest["layout"]
         self.assertEqual(layout["partitions"]["ecnvm_code"]["logical_base"], 0x08200000)
         self.assertEqual(layout["partitions"]["ecnvm_code"]["size_bytes"], 0x380000)
@@ -335,8 +334,8 @@ class MemoryLayoutResolverTests(unittest.TestCase):
 
     def test_h779_keeps_legacy_application_vectors_in_primary(self):
         manifest = resolver.resolve_build_layout(
-            _params(ROOT, "GD32H779IW", "GD32H779I_DESK_BUDDY"),
-            platform_root=PLATFORM, boards_root=ROOT / "boards")
+            _params(FIXTURE_BOARDS.parent, "GD32H779IW", "DEFAULT_LAYOUT"),
+            platform_root=PLATFORM, boards_root=FIXTURE_BOARDS)
         self.assertEqual(
             manifest["layout"]["flash_image"]["vector_partition"], "primary")
         self.assertEqual(

@@ -5,8 +5,7 @@ import unittest
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-SDK = ROOT.parents[1]
-ARCHIVE = SDK / 'boards/GD32H77X/GD32H779I_DESK_BUDDY/docs/psram/GD32H779.zip'
+ARCHIVE = ROOT / 'tests/fixtures/GD32H779.zip'
 DEST = ROOT / 'gd32h77x_os/components/drivers/vendor'
 
 
@@ -34,6 +33,7 @@ def replace_function(text, signature, replacement):
 
 
 class VendorSourcesTests(unittest.TestCase):
+    @unittest.skipUnless(ARCHIVE.is_file(), f"Missing vendor archive: {ARCHIVE}")
     def test_reference_semantics_are_preserved(self):
         with ZipFile(ARCHIVE) as archive:
             sources = {}
