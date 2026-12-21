@@ -68,7 +68,9 @@ class RepairSourceTests(unittest.TestCase):
         def fake_run_pyocd(command, _logger, _cwd, _env):
             calls.append(command)
             if "savemem" in command[-1]:
-                path = Path(command[-1].rsplit(" ", 1)[-1])
+                filename = command[-1].split(maxsplit=3)[3]
+                self.assertEqual(filename, "repair-source-readback.bin")
+                path = Path(_cwd) / filename
                 path.write_bytes(b"\xFF" * 0x20000)
             return 0, ""
 

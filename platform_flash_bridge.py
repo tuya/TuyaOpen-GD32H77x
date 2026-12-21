@@ -149,7 +149,7 @@ def _erase_repair_source_swd(pyocd, common, pack, target, frequency, probe_id,
          "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
          "-O", "resume_on_disconnect=false", "--pack", pack, "--target", target,
          "--probe", probe_id, "--no-wait", "--command",
-         "savemem 0x{:08X} {} {}".format(plan["base"], plan["size"], readback)],
+         "savemem 0x{:08X} {} repair-source-readback.bin".format(plan["base"], plan["size"])],
         logger, isolated, env)
     if ret != 0 or not readback.is_file():
         raise RuntimeError(f"SWD repair-source readback failed: {output or ret}")
