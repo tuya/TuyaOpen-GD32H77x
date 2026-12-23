@@ -294,10 +294,31 @@ static void test_abort_does_not_touch_buffers(void)
     puts("PASS: abort leaves no callback and IRQ does not touch freed buffers");
 }
 
+static void test_spi5_cs_pin(void)
+{
+    extern uint32_t fake_gpioa_af_mask;
+    TUYA_SPI_BASE_CFG_T cfg = {
+        .role = TUYA_SPI_ROLE_MASTER, .mode = TUYA_SPI_MODE0, .type = TUYA_SPI_SOFT_TYPE,
+        .databits = TUYA_SPI_DATA_BIT8, .bitorder = TUYA_SPI_ORDER_MSB2LSB, .freq_hz = 12000000U,
+    };
+    const uint32_t data_pins = GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
+    fake_spi_reset(TUYA_SPI_NUM_5);
+    fake_gpioa_af_mask = 0;
+    assert(tkl_spi_init(TUYA_SPI_NUM_5, &cfg) == OPRT_OK);
+    assert(fake_gpioa_af_mask == data_pins);
+    assert(tkl_spi_deinit(TUYA_SPI_NUM_5) == OPRT_OK);
+    cfg.type = TUYA_SPI_AUTO_TYPE;
+    fake_gpioa_af_mask = 0;
+    assert(tkl_spi_init(TUYA_SPI_NUM_5, &cfg) == OPRT_OK);
+    assert(fake_gpioa_af_mask == (data_pins | GPIO_PIN_4));
+    assert(tkl_spi_deinit(TUYA_SPI_NUM_5) == OPRT_OK);
+}
+
 int main(void)
 {
     int failures = 0;
 
+    test_spi5_cs_pin();
     test_transfer_complete();
     test_send_complete();
     test_recv_complete();

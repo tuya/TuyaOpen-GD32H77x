@@ -280,11 +280,12 @@ OPERATE_RET tkl_io_pinmux_config(TUYA_PIN_NAME_E pin, TUYA_PIN_FUNC_E pin_func)
     return OPRT_OK;
 }
 
+uint32_t fake_gpioa_af_mask;
+
 void gpio_af_set(uint32_t port, uint32_t af, uint32_t pin)
 {
-    (void)port;
     (void)af;
-    (void)pin;
+    if (port == GPIOA) fake_gpioa_af_mask |= pin;
 }
 
 void gpio_mode_set(uint32_t port, uint32_t mode, uint32_t pupd, uint32_t pin)

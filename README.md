@@ -1,5 +1,7 @@
 # TuyaOpen GD32H77x 平台
 
+[设备自动选择与片外资源独立打包、烧录](docs/external-flash.md)
+
 平台子仓库：`git@github.com:tuya/TuyaOpen-GD32H77x.git`。当前板级支持 `GD32H779V_START`，保留 GD32H77D/E/H779/RAP 芯片族定义供后续板卡使用。底层使用指定原厂 SDK，运行 FreeRTOS 11.2.0，不引入 RT-Thread SDK、设备框架或 SCons。
 
 长期架构和板级接线分别见 [平台架构](docs/architecture.md) 与

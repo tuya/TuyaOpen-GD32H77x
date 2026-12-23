@@ -64,6 +64,12 @@ target_sources(gd32h77x_tuyaos_adapter INTERFACE
     ${TUYAOS_UTILITY_SOURCES}
 )
 
+if(CONFIG_ENABLE_GD32H77X_SPI_NOR)
+    target_sources(gd32h77x_tuyaos_adapter INTERFACE
+        "${CMAKE_CURRENT_LIST_DIR}/src/driver/gd32h77x_spi_nor.c"
+    )
+endif()
+
 if(CONFIG_ENABLE_RTC)
     target_sources(gd32h77x_tuyaos_adapter INTERFACE
         "${CMAKE_CURRENT_LIST_DIR}/src/driver/tkl_rtc.c"
@@ -72,9 +78,16 @@ endif()
 
 target_sources(gd32h77x_tuyaos_adapter INTERFACE
     "${CMAKE_CURRENT_LIST_DIR}/src/system/tkl_fs.c"
+    "${CMAKE_CURRENT_LIST_DIR}/src/system/tkl_fs_fatfs.c"
 )
 
 target_link_libraries(gd32h77x_tuyaos_adapter INTERFACE
     gd32h77x_tuyaos_adapter_headers
     gd32h77x_upgrade
 )
+
+if(CONFIG_ENABLE_GD32H77X_EXT_FS)
+    target_sources(gd32h77x_tuyaos_adapter INTERFACE
+        "${CMAKE_CURRENT_LIST_DIR}/src/system/tkl_fs_littlefs.c")
+    target_link_libraries(gd32h77x_tuyaos_adapter INTERFACE gd32h77x_littlefs)
+endif()

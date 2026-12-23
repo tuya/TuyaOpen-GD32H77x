@@ -119,6 +119,7 @@ def backend_from_config(values: dict[str, str]) -> str:
     """Derive the selected streaming backend from the Kconfig choice."""
     selected = [
         backend for backend, symbol in (
+            ("auto", "CONFIG_ENABLE_GD32H77X_FLASH_BACKEND_AUTO"),
             ("swd", "CONFIG_ENABLE_GD32H77X_FLASH_BACKEND_SWD"),
             ("dfu", "CONFIG_ENABLE_GD32H77X_FLASH_BACKEND_DFU"),
             ("uart", "CONFIG_ENABLE_GD32H77X_FLASH_BACKEND_UART"),
@@ -263,6 +264,21 @@ def _psram_bindings(values: dict[str, str], pins: dict[str, str],
         "0" if "PC2_C" in selected else "1")
 
 
+# The AT transport uses the GD32 peripheral library directly. NOR goes through
+# tkl_io_pinmux_config, whose SPI routes differ from AT.
+_TKL_SPI_ROUTES = {
+    **SPI_ROUTES,
+    1: {"SCK": {"PB13": 5}, "MISO": {"PB14": 5}, "MOSI": {"PB15": 5}},
+    2: {"SCK": {"PC10": 5}, "MISO": {"PC11": 5}, "MOSI": {"PC12": 5}},
+    3: {"SCK": {"PE2": 5, "PE3": 5, "PE12": 5},
+        "MISO": {"PE5": 5, "PE13": 5, "PF0": 1},
+        "MOSI": {"PE6": 5, "PE14": 5, "PF1": 1}},
+    4: {"SCK": {"PE1": 1, "PF7": 5, "PH6": 5},
+        "MISO": {"PE3": 2, "PF8": 5, "PH7": 5},
+        "MOSI": {"PE7": 5, "PF9": 5, "PF11": 5}},
+}
+
+
 def hardware_bindings_from_config(values: dict[str, str]) -> dict[str, str]:
     """Map Kconfig hardware choices to the C tokens consumed by the platform."""
     console_uart = _selected_option(
@@ -345,6 +361,20 @@ def hardware_bindings_from_config(values: dict[str, str]) -> dict[str, str]:
             extra[f"GD32H77X_POWER_HOLD_{suffix}"] = token
         extra["GD32H77X_POWER_HOLD_LEVEL"] = (
             "1" if values.get("CONFIG_ENABLE_GD32H77X_POWER_HOLD_ACTIVE_HIGH") == "y" else "0")
+    if values.get("CONFIG_ENABLE_GD32H77X_SPI_NOR") == "y":
+        nor = _config_int(values, "GD32H77X_SPI_NOR_NUMBER", 0, 5)
+        if spi_active and nor == number:
+            raise ValueError("SPI NOR requires a dedicated controller, already used by AT SPI")
+        for signal in ("SCK", "MISO", "MOSI", "CS"):
+            pin = values[f"CONFIG_GD32H77X_SPI_NOR_{signal}"]
+            if signal == "CS":
+                pin_binding(pin)
+            else:
+                signal_binding(_TKL_SPI_ROUTES, nor, signal, pin)
+            pins[f"NOR {signal}"] = pin
+            # TKL GPIO numbers follow the port order in tkl_gpio.c (no GPIOI).
+            index = "ABCDEFGHJK".index(pin[1]) * 16 + int(pin[2:])
+            extra[f"GD32H77X_SPI_NOR_{signal}_NUM"] = str(index)
     _psram_bindings(values, pins, extra)
     validate_package(values.get("CONFIG_GD32H77X_CANONICAL_CHIP", ""), pins.values())
     used_pins = {}

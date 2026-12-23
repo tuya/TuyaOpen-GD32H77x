@@ -4,6 +4,60 @@
 # gd32h77x_config.cmake.
 menu "configure platform [GD32H77X]"
 
+menuconfig ENABLE_GD32H77X_SPI_NOR
+    bool "External SPI NOR flash"
+    default n
+
+if ENABLE_GD32H77X_SPI_NOR
+
+choice
+    prompt "SPI NOR model"
+    default GD32H77X_SPI_NOR_AUTO_DETECT
+    help
+      A fixed model still requires a matching JEDEC ID before data access.
+
+config GD32H77X_SPI_NOR_AUTO_DETECT
+    bool "Auto detect supported models"
+config GD32H77X_SPI_NOR_GD25Q256E
+    bool "GD25Q256E"
+config GD32H77X_SPI_NOR_MX25L25645G
+    bool "MX25L25645G"
+config GD32H77X_SPI_NOR_PY25Q256HB
+    bool "PY25Q256HB"
+endchoice
+
+config GD32H77X_SPI_NOR_NUMBER
+    int "Dedicated SPI controller"
+    range 0 5
+    default 0
+
+config GD32H77X_SPI_NOR_SCK
+    string "SCK GPIO"
+config GD32H77X_SPI_NOR_MISO
+    string "MISO GPIO"
+config GD32H77X_SPI_NOR_MOSI
+    string "MOSI GPIO"
+config GD32H77X_SPI_NOR_CS
+    string "Active-low software CS GPIO"
+
+config GD32H77X_SPI_NOR_CLOCK_HZ
+    int "Command and polling clock limit (Hz)"
+    range 1 12000000
+    default 12000000
+
+config GD32H77X_SPI_NOR_DMA_READ_CLOCK_HZ
+    int "DMA read clock limit (Hz, 0 disables DMA)"
+    range 0 40000000
+    default 0
+
+config ENABLE_GD32H77X_EXT_FS
+    bool "Use platform LittleFS on external NOR"
+    default n
+    help
+      Leave disabled for raw NOR. This does not select the SDK KV backend.
+
+endif
+
 menu "RTC"
 
 config ENABLE_GD32H77X_RTC_PCF8563
@@ -28,6 +82,12 @@ choice
     prompt "Default flashing backend"
     default ENABLE_GD32H77X_FLASH_BACKEND_SWD
 
+    config ENABLE_GD32H77X_FLASH_BACKEND_AUTO
+        bool "Auto detect SWD and USB DFU"
+        help
+          Select the only compatible endpoint or prompt when there are several.
+          UART is available by explicit selection only.
+
     config ENABLE_GD32H77X_FLASH_BACKEND_SWD
         bool "swd"
         help
@@ -46,7 +106,7 @@ endchoice
 
 config ENABLE_GD32H77X_FLASH_DFU_AUTOSTART
     bool "Start application after successful DFU flashing"
-    depends on ENABLE_GD32H77X_FLASH_BACKEND_DFU
+    depends on ENABLE_GD32H77X_FLASH_BACKEND_DFU || ENABLE_GD32H77X_FLASH_BACKEND_AUTO
     default n
     help
       Send the ROM DfuSe leave command after programming and verification.

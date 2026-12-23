@@ -325,7 +325,31 @@ add_test(NAME gd32h77x_entropy_state COMMAND test_entropy)
 add_test(NAME gd32h77x_tkl_random_adapter
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_tkl_random_source.py")
 
-set(GD32H77X_HOST_TESTS test_at_parser test_at_client test_socket test_profile test_module_reset test_display_fb_mem test_tkl_network_basics test_storage_bounds test_flash_info_partial
+add_executable(test_spi_nor test_spi_nor.c ../tuyaos/tuyaos_adapter/src/driver/gd32h77x_spi_nor.c)
+target_include_directories(test_spi_nor PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/fixtures" "${TUYA_ROOT}/src/common/include")
+target_compile_definitions(test_spi_nor PRIVATE GD32H77X_SPI_NOR_AUTO_DETECT=1)
+target_link_libraries(test_spi_nor PRIVATE gd32h77x_tuyaos_adapter_headers)
+add_test(NAME gd32h77x_spi_nor COMMAND test_spi_nor)
+add_test(NAME gd32h77x_spi_nor_dma_mismatch COMMAND test_spi_nor mismatch)
+add_test(NAME gd32h77x_spi_nor_py COMMAND test_spi_nor py)
+add_executable(test_spi_nor_fixed test_spi_nor.c ../tuyaos/tuyaos_adapter/src/driver/gd32h77x_spi_nor.c)
+target_include_directories(test_spi_nor_fixed PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/fixtures" "${TUYA_ROOT}/src/common/include")
+target_compile_definitions(test_spi_nor_fixed PRIVATE GD32H77X_SPI_NOR_MX25L25645G=1)
+target_link_libraries(test_spi_nor_fixed PRIVATE gd32h77x_tuyaos_adapter_headers)
+add_test(NAME gd32h77x_spi_nor_fixed COMMAND test_spi_nor_fixed)
+
+add_subdirectory("${GD32H77X_COMPONENTS_ROOT}/littlefs" littlefs)
+set(FS_ADAPTER "../tuyaos/tuyaos_adapter/src/system")
+add_executable(test_tkl_fs test_tkl_fs.c
+    ${FS_ADAPTER}/tkl_fs.c ${FS_ADAPTER}/tkl_fs_fatfs.c ${FS_ADAPTER}/tkl_fs_littlefs.c
+    ${GD32H77X_COMPONENTS_ROOT}/fatfs/ff.c ${GD32H77X_COMPONENTS_ROOT}/fatfs/ffunicode.c)
+target_include_directories(test_tkl_fs PRIVATE "${GD32H77X_TEST_FIXTURES}" "${TUYA_ROOT}/src/common/include"
+    "${GD32H77X_COMPONENTS_ROOT}/fatfs")
+target_compile_definitions(test_tkl_fs PRIVATE ENABLE_GD32H77X_EXT_FS=1)
+target_link_libraries(test_tkl_fs PRIVATE gd32h77x_tuyaos_adapter_headers gd32h77x_littlefs Threads::Threads)
+add_test(NAME gd32h77x_tkl_fs COMMAND test_tkl_fs)
+
+set(GD32H77X_HOST_TESTS test_spi_nor_fixed test_tkl_fs test_spi_nor test_at_parser test_at_client test_socket test_profile test_module_reset test_display_fb_mem test_tkl_network_basics test_storage_bounds test_flash_info_partial
     test_flash_routing test_flash_layout_generated test_ecnvm_flash_layout test_nor_protocol test_entropy test_http_response_content_length)
 if(TARGET test_vw553_tcp_options)
     list(APPEND GD32H77X_HOST_TESTS test_vw553_tcp_options test_vw553_tcp_option_masks)

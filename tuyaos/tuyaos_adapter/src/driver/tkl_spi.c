@@ -19,6 +19,9 @@
 
 #ifndef GD32H77X_SPI_HOST_TEST
 #include "gd32h77x_dma.h"
+#include "gd32h77x_spi_internal.h"
+#include "FreeRTOS.h"
+#include "semphr.h"
 #endif
 
 #define GD32H77X_SPI_TIMEOUT_MS       50U
@@ -64,6 +67,7 @@ typedef struct {
     uint8_t data_lost;
     uint8_t mode_fault;
 #ifndef GD32H77X_SPI_HOST_TEST
+    SemaphoreHandle_t rx_done;
     uint8_t dma_async;
     uint8_t *dma_rx_buf;
     uint32_t dma_tx_size;
@@ -181,9 +185,12 @@ static void __spi_apply_one_pin(const SPI_PIN_T *pin)
                             pin->pin);
 }
 
-static void __spi_init_gpio(TUYA_SPI_NUM_E port)
+static void __spi_init_gpio(TUYA_SPI_NUM_E port, const TUYA_SPI_BASE_CFG_T *cfg)
 {
-    __spi_apply_one_pin(&s_spi_pins[port].cs);
+    /* In software NSS mode the caller owns CS, possibly on another GPIO. */
+    if (cfg->type == TUYA_SPI_AUTO_TYPE) {
+        __spi_apply_one_pin(&s_spi_pins[port].cs);
+    }
     __spi_apply_one_pin(&s_spi_pins[port].clk);
     __spi_apply_one_pin(&s_spi_pins[port].miso);
     __spi_apply_one_pin(&s_spi_pins[port].mosi);
@@ -266,7 +273,7 @@ OPERATE_RET tkl_spi_init(TUYA_SPI_NUM_E port, const TUYA_SPI_BASE_CFG_T *cfg)
         return OPRT_INVALID_PARM;
     }
 
-    __spi_init_gpio(port);
+    __spi_init_gpio(port, cfg);
     periph = s_spi_periph[port];
     if (s_spi[port].initialized &&
         s_spi[port].cfg.role == TUYA_SPI_ROLE_MASTER) {
@@ -309,6 +316,9 @@ OPERATE_RET tkl_spi_init(TUYA_SPI_NUM_E port, const TUYA_SPI_BASE_CFG_T *cfg)
     }
     spi_enable(periph);
 
+#ifndef GD32H77X_SPI_HOST_TEST
+    if (s_spi[port].rx_done) vSemaphoreDelete(s_spi[port].rx_done);
+#endif
     memset(&s_spi[port], 0, sizeof(s_spi[port]));
     s_spi[port].periph = periph;
     s_spi[port].rcu = s_spi_rcu[port];
@@ -336,6 +346,9 @@ OPERATE_RET tkl_spi_deinit(TUYA_SPI_NUM_E port)
         if (rt != OPRT_OK) return rt;
     }
     spi_disable(s_spi[port].periph);
+#ifndef GD32H77X_SPI_HOST_TEST
+    if (s_spi[port].rx_done) vSemaphoreDelete(s_spi[port].rx_done);
+#endif
     memset(&s_spi[port], 0, sizeof(s_spi[port]));
     return OPRT_OK;
 }
@@ -465,15 +478,15 @@ static void __spi_dma_arm_spi_et(TUYA_SPI_NUM_E port)
     NVIC_EnableIRQ(s_spi_irqn[port]);
 }
 
-static OPERATE_RET __spi_dma_claim_pair(TUYA_SPI_NUM_E port)
+static OPERATE_RET __spi_dma_claim_pair(TUYA_SPI_NUM_E port, GD32H77X_DMA_CB cb, void *arg)
 {
     GD32H77X_SPI_STATE *state = &s_spi[port];
     OPERATE_RET rt;
 
     __spi_dma_release(port);
-    rt = gd32h77x_dma_claim(&state->dma_tx, s_spi_tx_request[port], NULL, NULL);
+    rt = gd32h77x_dma_claim(&state->dma_tx, s_spi_tx_request[port], cb, arg);
     if (rt != OPRT_OK) return OPRT_COM_ERROR;
-    rt = gd32h77x_dma_claim(&state->dma_rx, s_spi_rx_request[port], NULL, NULL);
+    rt = gd32h77x_dma_claim(&state->dma_rx, s_spi_rx_request[port], cb, arg);
     if (rt != OPRT_OK) {
         gd32h77x_dma_release(&state->dma_tx);
         return OPRT_COM_ERROR;
@@ -512,7 +525,7 @@ static OPERATE_RET __spi_dma_config_pair(TUYA_SPI_NUM_E port,
 
 static OPERATE_RET __spi_dma_begin(TUYA_SPI_NUM_E port,
                                    const void *send_buf, void *receive_buf,
-                                   uint32_t size)
+                                   uint32_t size, GD32H77X_DMA_CB cb, void *arg)
 {
     uint32_t periph = s_spi[port].periph;
     OPERATE_RET rt;
@@ -522,7 +535,7 @@ static OPERATE_RET __spi_dma_begin(TUYA_SPI_NUM_E port,
         size > GD32H77X_SPI_DMA_MAX_FRAMES)
         return OPRT_NOT_SUPPORTED;
 
-    rt = __spi_dma_claim_pair(port);
+    rt = __spi_dma_claim_pair(port, cb, arg);
     if (rt != OPRT_OK) return rt;
     rt = __spi_master_suspend(periph);
     if (rt != OPRT_OK) { __spi_dma_release(port); return rt; }
@@ -556,8 +569,77 @@ static bool __spi_dma_range_allowed(const void *data, uint32_t size)
     }
     const uintptr_t end = begin + size;
 
-    /* GD32H77x DMA cannot access the CPU-private DTCM. */
-    return end <= GD32H77X_DTCM_START || begin >= GD32H77X_DTCM_END;
+    /* Exclude the low CPU-local window and DTCM. */
+    return begin >= 0x00100000U && (end <= GD32H77X_DTCM_START || begin >= GD32H77X_DTCM_END);
+}
+
+typedef struct {
+    SemaphoreHandle_t done;
+    volatile bool failed;
+} SPI_RX_WAIT_T;
+
+static void __spi_rx_complete(gd32h77x_dma_handle_t *handle, GD32H77X_DMA_EVENT_E event, void *arg)
+{
+    (void)handle;
+    SPI_RX_WAIT_T *wait = arg;
+    if (event != GD32H77X_DMA_EVENT_COMPLETE) wait->failed = true;
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(wait->done, &woken);
+    portYIELD_FROM_ISR(woken);
+}
+
+/* Unlike the general blocking path, let the decoder run while the reader
+ * sleeps. Keep ordinary tkl_spi_recv available for short reads and recovery. */
+OPERATE_RET gd32h77x_spi_recv_dma(TUYA_SPI_NUM_E port, void *buf, uint32_t len, uint32_t hz)
+{
+    if ((unsigned)port >= TUYA_SPI_NUM_MAX || !buf || ((uintptr_t)buf & 31U) ||
+        !len || len > GD32H77X_SPI_DMA_MAX_FRAMES || !__spi_dma_range_allowed(buf, len))
+        return OPRT_INVALID_PARM;
+    GD32H77X_SPI_STATE *state = &s_spi[port];
+    uint32_t mask = tkl_system_enter_critical();
+    if (!state->initialized || state->irq_enabled || state->transfer_active) {
+        tkl_system_exit_critical(mask);
+        return OPRT_COM_ERROR;
+    }
+    state->transfer_active = 1U;
+    tkl_system_exit_critical(mask);
+
+    if (!state->rx_done) state->rx_done = xSemaphoreCreateCounting(2U, 0U);
+    SPI_RX_WAIT_T wait = {.done = state->rx_done};
+    /* A failed transfer may have posted only one completion. */
+    while (wait.done && xSemaphoreTake(wait.done, 0) == pdTRUE) {}
+    OPERATE_RET rt = wait.done ? __spi_dma_begin(port, NULL, buf, len, __spi_rx_complete, &wait)
+                               : OPRT_MALLOC_FAILED;
+    if (rt == OPRT_OK) {
+        /* __spi_dma_begin leaves the master disabled. Only change the
+         * prescaler while idle, then restore it before returning to the bus. */
+        uint32_t prescale = SPI_CFG0(state->periph) & SPI_CFG0_PSC;
+        SPI_CFG0(state->periph) = (SPI_CFG0(state->periph) & ~SPI_CFG0_PSC) |
+                                  __spi_prescaler(state->base_freq, hz);
+        spi_enable(state->periph);
+        if (gd32h77x_dma_start(&state->dma_rx, true) != GD32H77X_DMA_OK ||
+            gd32h77x_dma_start(&state->dma_tx, true) != GD32H77X_DMA_OK) {
+            rt = OPRT_COM_ERROR;
+        } else {
+            spi_master_transfer_start(state->periph, SPI_TRANS_START);
+            for (unsigned i = 0; i < 2 && rt == OPRT_OK; ++i) {
+                if (xSemaphoreTake(wait.done, pdMS_TO_TICKS(GD32H77X_SPI_DMA_TIMEOUT_MS)) != pdTRUE)
+                    rt = OPRT_TIMEOUT;
+                else if (wait.failed) rt = OPRT_COM_ERROR;
+            }
+            if (rt == OPRT_OK) rt = __spi_wait_flag(state->periph, SPI_FLAG_ET);
+        }
+        if (rt != OPRT_OK) (void)__spi_master_suspend(state->periph);
+        spi_disable(state->periph);
+        SPI_CFG0(state->periph) = (SPI_CFG0(state->periph) & ~SPI_CFG0_PSC) | prescale;
+        __spi_dma_release(port);
+        __spi_dma_cache_invalidate(buf, len);
+    }
+    state->data_count = rt == OPRT_OK ? (int32_t)len : 0;
+    mask = tkl_system_enter_critical();
+    state->transfer_active = 0U;
+    tkl_system_exit_critical(mask);
+    return rt;
 }
 
 static OPERATE_RET __spi_dma_transfer_blocking(TUYA_SPI_NUM_E port,
@@ -576,7 +658,7 @@ static OPERATE_RET __spi_dma_transfer_blocking(TUYA_SPI_NUM_E port,
         uint8_t *rx8 = receive_buf == NULL ? NULL :
                        (uint8_t *)receive_buf + offset;
 
-        rt = __spi_dma_begin(port, tx8, rx8, bytes);
+        rt = __spi_dma_begin(port, tx8, rx8, bytes, NULL, NULL);
         if (rt != OPRT_OK) break;
         spi_enable(s_spi[port].periph);
         (void)gd32h77x_dma_start(&s_spi[port].dma_rx, false);
@@ -638,7 +720,7 @@ static OPERATE_RET __spi_dma_start_async(TUYA_SPI_NUM_E port,
                             TUYA_SPI_EVENT_RX_COMPLETE);
     tkl_system_exit_critical(mask);
 
-    rt = __spi_dma_begin(port, send_buf, receive_buf, size);
+    rt = __spi_dma_begin(port, send_buf, receive_buf, size, NULL, NULL);
     if (rt != OPRT_OK) {
         mask = tkl_system_enter_critical();
         state->transfer_active = 0U;

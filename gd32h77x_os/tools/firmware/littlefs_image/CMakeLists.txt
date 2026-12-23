@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(gd32_littlefs_image LANGUAGES C CXX)
+add_subdirectory(../../../components/littlefs littlefs)
+add_executable(littlefs_image main.cpp)
+target_compile_features(littlefs_image PRIVATE cxx_std_17)
+target_compile_options(littlefs_image PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(littlefs_image PRIVATE gd32h77x_littlefs)

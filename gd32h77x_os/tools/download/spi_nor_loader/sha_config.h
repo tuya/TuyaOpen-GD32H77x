@@ -1,0 +1,2 @@
+#define MBEDTLS_SHA256_C
+#define MBEDTLS_SHA224_C

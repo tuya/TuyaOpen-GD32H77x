@@ -142,6 +142,82 @@ def _fake_uart_module(calls, image):
     return SimpleNamespace(CNVM_BASE=0x08000000, CNVM_PAGE=0x10000, flash=flash)
 
 
+class TestEndpointSelection(unittest.TestCase):
+    def setUp(self):
+        self.config = {"CONFIG_FLASH_BACKEND": "auto"}
+        self.swd = patch.object(bridge, "_discover_swd", return_value=[("200", "CMSIS-DAP")])
+        self.dfu = patch.object(bridge, "_discover_dfu", return_value=[("1-3", "dfuserial")])
+        self.probes = self.swd.start()
+        self.devices = self.dfu.start()
+        self.addCleanup(self.swd.stop)
+        self.addCleanup(self.dfu.stop)
+
+    def choose(self, port="", **kwargs):
+        return bridge._choose_endpoint(self.config, *bridge._request(self.config, port), None, **kwargs)
+
+    def test_mixed_prompt_and_noninteractive(self):
+        with patch("sys.stdin.isatty", return_value=False), self.assertRaisesRegex(RuntimeError, "Multiple"):
+            self.choose()
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="2"):
+            self.assertEqual(self.choose(), ("dfu", "1-3"))
+            self.assertEqual(self.config["CONFIG_FLASH_USB_SERIAL"], "dfuserial")
+
+    def test_explicit_selectors(self):
+        self.assertEqual(self.choose("dfu:1"), ("dfu", "1-3"))
+        self.assertEqual(self.choose("dfuserial"), ("dfu", "1-3"))
+        self.assertEqual(self.choose("1-3"), ("dfu", "1-3"))
+        self.assertEqual(self.choose("200"), ("swd", "200"))
+        self.assertEqual(self.choose("20"), ("swd", "200"))
+        self.probes.return_value.append(("100", "other"))
+        self.assertEqual(self.choose("swd:1"), ("swd", "100"))
+        self.assertEqual(self.choose("swd:2"), ("swd", "200"))
+        for invalid in ["swd:0", "dfu:2", "swd:", "unknown"]:
+            with self.assertRaises((RuntimeError, ValueError)):
+                self.choose(invalid)
+        self.assertEqual(bridge._request(self.config, "/dev/ttyUSB0"), ("uart", "/dev/ttyUSB0", False))
+
+    def test_single_device_and_disconnection(self):
+        self.probes.return_value = []
+        self.assertEqual(self.choose(), ("dfu", "1-3"))
+        self.devices.return_value = []
+        with self.assertRaises(RuntimeError):
+            self.choose()
+        with self.assertRaises(RuntimeError):
+            bridge._select_swd_probe([{"unique_id": "2000"}], "exact:200")
+
+    def test_auto_external_uses_only_spi_nor(self):
+        from gd32h77x_os.tools.download import spi_nor_swd
+        with patch.object(bridge, "_board_flash_config", return_value=self.config), \
+                patch.object(bridge, "_platform_config", return_value={}), \
+                patch.object(bridge, "_resolve_current_layout") as layout, \
+                patch.object(spi_nor_swd, "load_image", return_value=b"data") as load, \
+                patch.object(spi_nor_swd, "flash_image") as program, \
+                patch.object(bridge, "_flash_swd") as mcu:
+            for success in [True, False]:
+                program.side_effect = None if success else RuntimeError("transfer interrupted")
+                result = bridge.platform_flash({}, None, "", 0, "", None, external="test.bin")
+                self.assertEqual(result["success"], success)
+                load.assert_called_with(Path("test.bin"), {})
+                program.assert_called_with(b"data", {}, "200")
+            self.devices.assert_not_called()
+            layout.assert_not_called()
+            mcu.assert_not_called()
+
+    def test_external_filters_and_never_falls_back(self):
+        self.assertEqual(self.choose(swd_only=True), ("swd", "200"))
+        self.devices.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.choose("dfu", swd_only=True)
+        with patch.object(bridge, "_board_flash_config", return_value=self.config), \
+                patch.object(bridge, "_resolve_current_layout") as layout, \
+                patch.object(bridge, "_flash_swd") as mcu:
+            for arg in ["dfu", "uart"]:
+                result = bridge.platform_flash({}, None, arg, 0, "", None, external="test.bin")
+                self.assertFalse(result["success"])
+            layout.assert_not_called()
+            mcu.assert_not_called()
+
+
 class TestGd32h77xFlashBridge(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

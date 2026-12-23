@@ -18,6 +18,49 @@ SPEC.loader.exec_module(platform_config)
 
 class PlatformConfigTests(unittest.TestCase):
 
+    def test_nor_board_config_and_overrides(self):
+        board = FIXTURES / "octal_spi.config"
+        values = platform_config.resolve_config(PLATFORM, "GD32H77EIW", board)
+        bindings = platform_config.hardware_bindings_from_config(values)
+        for name, pin in zip(("SCK", "MISO", "MOSI", "CS"), (5, 6, 7, 75)):
+            self.assertEqual(bindings[f"GD32H77X_SPI_NOR_{name}_NUM"], str(pin))
+        self.assertEqual(platform_config.backend_from_config(values), "auto")
+        self.assertEqual(values["CONFIG_GD32H77X_SPI_NOR_AUTO_DETECT"], "y")
+        self.assertEqual(values["CONFIG_ENABLE_GD32H77X_EXT_FS"], "y")
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "nor.config"
+            for model in ("GD25Q256E", "MX25L25645G", "PY25Q256HB"):
+                config.write_text(board.read_text() + f"\nCONFIG_GD32H77X_SPI_NOR_{model}=y\n"
+                                  "# CONFIG_ENABLE_GD32H77X_EXT_FS is not set\n")
+                values = platform_config.write_outputs(PLATFORM, "GD32H77EIW", "test", Path(tmp), config)
+                self.assertEqual(values["CONFIG_GD32H77X_SPI_NOR_AUTO_DETECT"], "n")
+                self.assertEqual(values[f"CONFIG_GD32H77X_SPI_NOR_{model}"], "y")
+                self.assertEqual(values["CONFIG_ENABLE_GD32H77X_EXT_FS"], "n")
+        values = platform_config.resolve_config(PLATFORM, "GD32H779VW")
+        self.assertEqual(values["CONFIG_ENABLE_GD32H77X_SPI_NOR"], "n")
+        self.assertNotIn("GD32H77X_SPI_NOR_CS_NUM", platform_config.hardware_bindings_from_config(values))
+
+    def test_nor_routes_match_tkl_pinmux(self):
+        source = (PLATFORM / "tuyaos/tuyaos_adapter/src/driver/tkl_pinmux.c").read_text()
+        routes = set(re.findall(r"R\((\d+), TUYA_SPI(\d+)_(CLK|MISO|MOSI), (\d+)\)", source))
+        for port, signals in platform_config._TKL_SPI_ROUTES.items():
+            for signal, choices in signals.items():
+                for pin, af in choices.items():
+                    index = "ABCDEFGHJK".index(pin[1]) * 16 + int(pin[2:])
+                    channel = "CLK" if signal == "SCK" else signal
+                    self.assertIn((str(index), str(port), channel, str(af)), routes)
+
+    def test_nor_rejects_conflicting_bus_and_pins(self):
+        values = platform_config.resolve_config(
+            PLATFORM, "GD32H77EIW",
+            FIXTURES / "octal_spi.config")
+        for name, value, error in (("NUMBER", "1", "dedicated controller"),
+                                   ("CS", "PA6", "same GPIO"), ("CS", "PG6", "same GPIO"),
+                                   ("MISO", "PA5", "unsupported route")):
+            with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, error):
+                platform_config.hardware_bindings_from_config(
+                    {**values, f"CONFIG_GD32H77X_SPI_NOR_{name}": value})
+
     def test_spi_console_routes_and_early_power_hold(self):
         values = platform_config.resolve_config(
             PLATFORM, "GD32H77EIW",

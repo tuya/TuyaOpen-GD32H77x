@@ -4,6 +4,9 @@
 Flash settings come from the platform-owned Kconfig. Target identity is derived from
 ``CHIP_CHOICE`` and the build-bound canonical device registry:
 
+``auto``
+    Enumerate matching SWD and USB DFU endpoints. Explicit external SPI NOR
+    images use only SWD and bypass the MCU package resolver.
 ``dfu``
     Native DfuSe over libusb. Erase sectors and capacity come from the resolved
     platform memory registry, never from the ROM's DfuSe descriptor (the H77x
@@ -46,7 +49,7 @@ from platform_config import backend_from_config, resolve_config
 
 
 _PLATFORM = "GD32H77X"
-_BACKENDS = ("dfu", "swd", "uart")
+_BACKENDS = ("auto", "dfu", "swd", "uart")
 
 # GD32 ROM DFU protocol constants. These are fixed by the ROM loader and are
 # not board/application configuration.
@@ -210,6 +213,12 @@ def _platform_config(using_data: dict, boards_root: str) -> Dict[str, str]:
     chip = _chip_from_using(using_data)
     project_config = (Path(boards_root) / _PLATFORM / board / "platform_config"
                       / "gd32h77x.config")
+    override = Path.cwd() / "platform_config" / f"{board}.config"
+    if override.is_file():
+        from tuya_project_config import stage_project_config
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = stage_project_config(Path(boards_root).parent, board, Path(tmp) / "project.config", Path.cwd())
+            return resolve_config(Path(__file__).resolve().parent, chip, staged)
     return resolve_config(
         Path(__file__).resolve().parent, chip,
         project_config if project_config.is_file() else None)
@@ -1755,7 +1764,111 @@ def _run_pyocd(command, logger, cwd, env):
     return result.returncode, output
 
 
+def _discover_swd(config, logger):
+    with tempfile.TemporaryDirectory(prefix="gd32h77x-probes-") as tmp:
+        env = dict(os.environ, PYOCD_USER_DIR=tmp)
+        rc, output = _run_pyocd(
+            [sys.executable, "-m", "pyocd", "json", "--probes", "--no-config",
+             "--project", tmp, "--script", os.devnull], logger, Path(tmp), env)
+        if rc:
+            raise RuntimeError(f"pyOCD probe discovery failed: {output}")
+        doc = json.loads(output)
+        if doc.get("status") != 0:
+            raise RuntimeError(doc.get("error", "Cannot list SWD probes"))
+        return [(item["unique_id"], item.get("info") or "SWD probe")
+                for item in doc["boards"] if item.get("unique_id")]
+
+
+def _discover_dfu(config, logger):
+    dfuse = _dfuse_module()
+    lib, devices = dfuse.open_dfu_devices(*_dfu_identity(config))
+    found = []
+    try:
+        for dev in devices:
+            try:
+                _select_dfu_interface(dev.interfaces(), int(config["CONFIG_FLASH_DFU_ALT"], 0),
+                                      config["CONFIG_FLASH_DFU_ALT_NAME"], require_upload=True)
+            except Exception as exc:
+                if logger:
+                    logger.debug(f"Skipping USB path {dev.path}: {exc}")
+                continue
+            serial = dev.serial or ""
+            if not config.get("CONFIG_FLASH_USB_SERIAL") or config["CONFIG_FLASH_USB_SERIAL"] == serial:
+                found.append((dev.path, serial))
+    finally:
+        for dev in devices:
+            dev.close()
+        lib.close()
+    return found
+
+
+def _request(config, port):
+    backend = _backend(config)
+    name, sep, arg = port.partition(":")
+    if name.lower() in ("swd", "dfu", "uart"):
+        if sep and not arg:
+            raise ValueError("Missing device after ':'")
+        return name.lower(), arg, bool(sep and arg.isdecimal() and name.lower() != "uart")
+    if backend == "auto" and (port.startswith("/dev/") or re.fullmatch(r"COM[0-9]+", port, re.I)):
+        backend = "uart"
+    return backend, port, False
+
+
+def _choose_endpoint(config, backend, selector, indexed, logger, *, swd_only=False):
+    """List by transport, then bind the chosen row to its stable ID before any write."""
+    if swd_only and backend not in ("swd", "auto"):
+        raise ValueError("This image requires SWD")
+    endpoints = []
+    failures = []
+    for kind, discover in (("swd", _discover_swd), ("dfu", _discover_dfu)):
+        if backend not in ("auto", kind) or (swd_only and kind != "swd"):
+            continue
+        try:
+            rows = sorted(discover(config, logger))
+        except Exception as exc:
+            failures.append(f"{kind}: {exc}")
+            continue
+        for number, (key, label) in enumerate(rows, 1):
+            endpoints.append((kind, key, label, number))
+    if failures and logger:
+        logger.warning("Discovery: " + "; ".join(failures))
+    if indexed:
+        endpoints = [e for e in endpoints if e[3] == int(selector)]
+    elif selector:
+        exact = [e for e in endpoints if selector == e[1] or (e[0] == "dfu" and selector == e[2])]
+        endpoints = exact or [e for e in endpoints if e[0] == "swd" and selector in e[1]]
+    if not endpoints:
+        raise RuntimeError(f"No matching {backend} flash device for {selector!r}. " + "; ".join(failures))
+    if len({e[:2] for e in endpoints}) != len(endpoints):
+        raise RuntimeError("Duplicate device identifiers. Disconnect ambiguous devices.")
+    index = 0
+    if len(endpoints) > 1:
+        print("Available flash devices:")
+        for i, (kind, key, label, number) in enumerate(endpoints, 1):
+            print(f"  [{i}] {kind.upper()}  {label}  {key}  (-p {kind}:{number})")
+        if not sys.stdin.isatty():
+            raise RuntimeError("Multiple flash devices. Specify -p with a listed endpoint.")
+        try:
+            answer = input("Select device by number (q to cancel): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            raise RuntimeError("Flash selection cancelled") from None
+        if not answer.isdecimal() or not 1 <= int(answer) <= len(endpoints):
+            raise RuntimeError("Invalid selection or cancelled")
+        index = int(answer) - 1
+    kind, key, label, _ = endpoints[index]
+    if kind == "dfu":
+        config["CONFIG_FLASH_USB_SERIAL"] = label
+    if logger:
+        logger.info(f"Selected {kind.upper()} {key} {label}")
+    return kind, key
+
+
 def _select_swd_probe(probes: List[dict], selector: str):
+    if selector.startswith("exact:"):
+        uid = selector[6:]
+        if sum(p.get("unique_id") == uid for p in probes) != 1:
+            raise RuntimeError("Selected SWD probe disconnected or ambiguous")
+        return uid
     if selector:
         matches = [entry for entry in probes
                    if entry.get("unique_id", "") == selector]
@@ -1800,14 +1913,25 @@ def _select_swd_probe(probes: List[dict], selector: str):
 # ---------------------------------------------------------------------------
 
 def platform_flash(using_data, binfile, port, baud, boards_root, logger,
-                   verify=True):
-    """Called by tos.py flash after the standard build artifact check."""
+                   verify=True, external=None):
+    """Dispatch exactly one requested flash operation."""
     package_temp = None
     try:
         config = _board_flash_config(using_data, boards_root)
         config["CONFIG_FLASH_VERIFY"] = "y" if verify else "n"
         port = str(port or "").strip()
-        backend = _backend(config)
+        backend, port, indexed = _request(config, port)
+        if external is not None:
+            if baud or not verify:
+                raise ValueError("External SWD requires verification and does not use --baud")
+            if backend not in ("auto", "swd"):
+                raise ValueError("External SPI NOR requires SWD")
+            from gd32h77x_os.tools.download import spi_nor_swd
+            values = _platform_config(using_data, boards_root)
+            image = spi_nor_swd.load_image(Path(external), values)
+            _, probe = _choose_endpoint(config, backend, port, indexed, logger, swd_only=True)
+            spi_nor_swd.flash_image(image, values, probe)
+            return {"success": True}
         if baud and backend != "uart":
             raise ValueError(
                 "GD32H77X -b/--baud is only valid with the uart backend; "
@@ -1842,6 +1966,12 @@ def platform_flash(using_data, binfile, port, baud, boards_root, logger,
             if not sidecar.is_file():
                 raise ValueError("Layout declares ecnvm_code but the QIO package is missing its ECNVM payload")
             mapped_payloads = [dict(report["mapped_payloads"][0], path=str(sidecar))]
+        if backend == "auto" or indexed:
+            backend, port = _choose_endpoint(config, backend, port, indexed, logger,
+                                             swd_only=bool(external_payloads))
+            # Do not let a disconnected probe become a substring match on rediscovery.
+            if backend == "swd":
+                port = "exact:" + port
         if mapped_payloads and backend not in ("swd", "dfu"):
             raise ValueError(
                 "ECNVM executable payloads require the swd or dfu backend; no probe opened")

@@ -13,6 +13,26 @@
 #include "tkl_memory.h"
 #include "gd32h77x_config.h"
 #include "at_device.h"
+#if ENABLE_GD32H77X_SPI_NOR
+#include "gd32h77x_spi_nor.h"
+
+static void start_spi_nor(void)
+{
+    const gd32h77x_spi_nor_config_t bus = {
+        .port = GD32H77X_SPI_NOR_NUMBER,
+        .clk = GD32H77X_SPI_NOR_SCK_NUM,
+        .miso = GD32H77X_SPI_NOR_MISO_NUM,
+        .mosi = GD32H77X_SPI_NOR_MOSI_NUM,
+        .cs = GD32H77X_SPI_NOR_CS_NUM,
+        .hz = GD32H77X_SPI_NOR_CLOCK_HZ,
+        .dma_read_hz = GD32H77X_SPI_NOR_DMA_READ_CLOCK_HZ,
+    };
+    gd32h77x_spi_nor_info_t info = {0};
+    OPERATE_RET rc = gd32h77x_spi_nor_init(&bus, &info);
+    tkl_log_output("SPI NOR JEDEC=%06lx size=%lu ret=%d\r\n",
+                   (unsigned long)info.jedec_id, (unsigned long)info.size, (int)rc);
+}
+#endif
 
 #define AT_WARMUP_TIMEOUT_MS 10000U
 #define AT_WARMUP_TASK_STACK_WORDS 1024U
@@ -102,6 +122,9 @@ void app_entry(void *argument)
     if (psram_rt != OPRT_OK) {
         tkl_log_output("[PSRAM] platform init failed rt=%d\r\n", psram_rt);
     }
+#endif
+#if ENABLE_GD32H77X_SPI_NOR
+    start_spi_nor();
 #endif
     start_at_warmup();
     tuya_app_early_init();
