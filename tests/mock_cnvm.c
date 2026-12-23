@@ -45,7 +45,7 @@ static const gd32h77x_layout_device_t *mock_cnvm_kv_device_for_range(
     uint32_t address, uint32_t size)
 {
     const gd32h77x_layout_partition_t *partition =
-        &gd32h77x_layout_partitions[GD32H77X_LAYOUT_PART_KV];
+        &gd32h77x_layout_partitions[GD32H77X_LAYOUT_PART_TUYA];
     const uint64_t end = (uint64_t)address + size;
     if (size == 0U || end > (uint64_t)UINT32_MAX + 1U) {
         return NULL;

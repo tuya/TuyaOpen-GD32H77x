@@ -28,7 +28,6 @@ target_include_directories(${EXAMPLE_LIB} PRIVATE
     ${GD32H77X_ROOT}/gd32h77x_os/components/FreeRTOS/portable/GCC/ARM_CM7/r0p1
     ${CMAKE_BINARY_DIR}/gd32h77x/generated/memory/include
     ${CMAKE_BINARY_DIR}/gd32h77x/generated/platform_config/include
-    ${GD32H77X_ROOT}/tests/generated-layout/include
 )
 target_compile_definitions(${EXAMPLE_LIB} PRIVATE
     GD32H779XW
