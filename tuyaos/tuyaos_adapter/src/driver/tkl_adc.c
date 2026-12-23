@@ -21,6 +21,7 @@
 #include "tkl_system.h"
 #include "tuya_error_code.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 #define GD32H77X_ADC_CONTROLLERS      3U
@@ -193,6 +194,12 @@ static OPERATE_RET __adc_wait_eorc(uint32_t periph, uint32_t timeout_ms)
     return OPRT_OK;
 }
 
+/* ADC0 channel 21 is wired internally and has no GPIO mux. */
+static bool __adc_is_vrefint(TUYA_ADC_NUM_E port, uint8_t channel)
+{
+    return port == TUYA_ADC_NUM_0 && channel == 21U;
+}
+
 static OPERATE_RET __adc_convert_once(TUYA_ADC_NUM_E port, uint8_t channel,
                                       uint32_t *raw)
 {
@@ -202,7 +209,7 @@ static OPERATE_RET __adc_convert_once(TUYA_ADC_NUM_E port, uint8_t channel,
 
     if (raw == NULL || port >= GD32H77X_ADC_CONTROLLERS ||
         channel >= GD32H77X_ADC_CHANNELS || s_adc[port].initialized == 0U ||
-        s_adc_pins[port][channel].valid == 0U) {
+        (!__adc_is_vrefint(port, channel) && s_adc_pins[port][channel].valid == 0U)) {
         return OPRT_INVALID_PARM;
     }
 
@@ -249,6 +256,12 @@ OPERATE_RET tkl_adc_init(TUYA_ADC_NUM_E port, TUYA_ADC_BASE_CFG_T *cfg)
 
     for (uint8_t channel = 0U; channel < GD32H77X_ADC_CHANNELS; ++channel) {
         if ((cfg->ch_list.data & (1UL << channel)) != 0U) {
+            if (__adc_is_vrefint(port, channel)) {
+                if (cfg->type != TUYA_ADC_INNER_SAMPLE_VOL) {
+                    return OPRT_NOT_SUPPORTED;
+                }
+                continue;
+            }
             if (s_adc_pins[port][channel].valid == 0U) {
                 return OPRT_NOT_SUPPORTED;
             }
@@ -342,7 +355,7 @@ OPERATE_RET tkl_adc_read_data(TUYA_ADC_NUM_E port, int32_t *buff, uint16_t len)
         return OPRT_INVALID_PARM;
     }
 
-    for (uint8_t channel = 0U; channel < 16U; ++channel) {
+    for (uint8_t channel = 0U; channel < GD32H77X_ADC_CHANNELS; ++channel) {
         if ((s_adc[port].ch_list & (1UL << channel)) == 0U) {
             continue;
         }
