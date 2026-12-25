@@ -23,6 +23,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "gd32h77x_config.h"
 #include "gd32h77x_78x.h"
 #include "gd32h77x_78x_ipa.h"
 #include "tkl_system.h"
@@ -31,6 +32,7 @@
 #define GD32H77X_DMA2D_LINEOFF_MASK 0x3FFFU
 #define GD32H77X_DMA2D_WIDTH_MASK   0x3FFFU
 #define GD32H77X_DMA2D_HEIGHT_MASK  0xFFFFU
+#define GD32H77X_IPA_PSRAM_WRITE_ALIGN 32U
 
 #define GD32H77X_DMA2D_INT_ERROR (IPA_INT_TAE | IPA_INT_WCF)
 #define GD32H77X_DMA2D_INT_ALL   (GD32H77X_DMA2D_INT_ERROR | IPA_INT_FTF)
@@ -215,12 +217,28 @@ static OPERATE_RET __dma2d_config_prepare(const TKL_DMA2D_FRAME_INFO_T *src,
 
     cfg->src_addr = (uint32_t)((uintptr_t)src->pbuf + (uintptr_t)src_offset);
     cfg->dst_addr = (uint32_t)((uintptr_t)dst->pbuf + (uintptr_t)dst_offset);
+#if defined(ENABLE_GD32H77X_PSRAM) && ENABLE_GD32H77X_PSRAM && GD32H77X_PSRAM_ACCESS_MAPPED
+    /* A linear PSRAM write can wrap within a 1 KiB row. Keep every IPA
+     * output line on a 32-byte boundary, including the destination crop. */
+    if (cfg->dst_addr - GD32H77X_PSRAM_MAPPED_BASE < GD32H77X_PSRAM_SIZE_BYTES) {
+        uint32_t stride = (uint32_t)dst->width * dst_format.bytes_per_pixel;
+        if ((cfg->dst_addr % GD32H77X_IPA_PSRAM_WRITE_ALIGN) != 0U ||
+            (block_height > 1U && (stride % GD32H77X_IPA_PSRAM_WRITE_ALIGN) != 0U)) {
+            return OPRT_NOT_SUPPORTED;
+        }
+    }
+#endif
     cfg->block_width = block_width;
     cfg->block_height = block_height;
     cfg->src_frame_bytes = (uint32_t)src_bytes;
     cfg->dst_frame_bytes = (uint32_t)dst_bytes;
     cfg->ppf = src_format.ppf;
     cfg->dpf = dst_format.dpf;
+    /* IPA reads packed R,G,B bytes as B,G,R. Swap the output channels
+     * only for this conversion. Native RGB565 and YUV inputs are unchanged. */
+    if (src->type == TUYA_FRAME_FMT_RGB888 && dst->type == TUYA_FRAME_FMT_RGB565) {
+        cfg->dpf = IPA_DPF_BGR565;
+    }
     cfg->convert = convert || src->type != dst->type;
     if (!cfg->convert) {
         /* Same-format copy: keep source and destination formats identical so
