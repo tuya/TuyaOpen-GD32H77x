@@ -208,6 +208,8 @@ LAYOUT=examples/system/gd32h77x_bringup/.build/bin/gd32h77x_bringup_1.0.0.layout
 
 `GD32H77X_TOOLCHAIN` 指向 GNU Arm Embedded 安装目录时，上述命令会从其 `bin/` 目录选 GCC；也可直接设置 `ARM_NONE_EABI_GCC`，或让 `arm-none-eabi-gcc` 与 `arm-none-eabi-objcopy` 位于 `PATH`。烧录时使用同一环境变量供即时构建使用。
 
+SWD 烧录主控固件时，平台在全部写入和所选校验成功后，通过同一调试器发送一次系统复位请求（SYSRESETREQ）以启动应用。写入或校验失败时跳过复位。若复位命令失败，工具会提示固件已写入并报告复位错误。单独烧录片外资源的 `--external` 流程保持不变。
+
 TuyaOpen 默认 backend 可来自芯片配置或可选的板级 `platform_config/gd32h77x.config`；板级存在覆盖时由 TuyaOpen 前端 staging 为 build 下的 `project/tuya/project.config`。设备始终自动枚举；SWD Pack、UART baud 和 readback verify 是主机运行时参数。
 
 | 项目 | 默认/来源 | 运行时覆盖 |

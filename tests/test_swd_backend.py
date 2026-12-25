@@ -42,6 +42,7 @@ class TestGd32h77xSwdBackend(unittest.TestCase):
         self.calls = []
         self.payload = None
         self.readback_delta = 0
+        self.reset_result = (0, "Resetting target")
         self.probe_list = [{"unique_id": "cmsis-dap:probe-a", "info": "mock A"}]
         self.cwd_paths = []
 
@@ -62,6 +63,8 @@ class TestGd32h77xSwdBackend(unittest.TestCase):
             return 0, "mock flash command"
         if "commander" in command:
             argv = shlex.split(command[command.index("--command") + 1])
+            if argv == ["reset", "sysresetreq"]:
+                return self.reset_result
             self.assertEqual(argv[0], "savemem")
             self.assertEqual(argv[3], "readback.bin")
             data = bytearray(self.payload)
@@ -112,19 +115,29 @@ class TestGd32h77xSwdBackend(unittest.TestCase):
         self.assertIn("padded CNVM bytes read back and verified", result["message"])
         pack_paths = [command[command.index("--pack") + 1]
                       for command in self.calls if "--pack" in command]
-        self.assertEqual(pack_paths, [str(Path("relative pack.pack").resolve())] * 3)
+        self.assertEqual(pack_paths, [str(Path("relative pack.pack").resolve())] * 4)
+        self.assertEqual(self.calls[-1], readback[:-1] + ["reset sysresetreq"])
+        self.assertEqual(sum("reset sysresetreq" in cmd for cmd in self.calls), 1)
+
+    def test_reset_failure_reports_completed_programming(self):
+        self.reset_result = (1, "probe disconnected")
+        result = self._flash()
+        self.assertFalse(result["success"])
+        self.assertIn("programming completed but system reset failed", result["message"])
+        self.assertIn("probe disconnected", result["message"])
 
     def test_readback_mismatch_fails(self):
         self.readback_delta = 1
         result = self._flash()
         self.assertFalse(result["success"])
         self.assertIn("readback mismatch", result["message"])
+        self.assertFalse(any("reset sysresetreq" in cmd for cmd in self.calls))
 
-    def test_verification_disabled_is_reported_and_skips_commander(self):
+    def test_verification_disabled_skips_readback_but_still_resets(self):
         result = self._flash({**self.config, "CONFIG_FLASH_VERIFY": "n"})
         self.assertTrue(result["success"], result)
         self.assertIn("verification skipped", result["message"])
-        self.assertFalse(any("commander" in command for command in self.calls))
+        self.assertEqual([cmd[-1] for cmd in self.calls if "commander" in cmd], ["reset sysresetreq"])
 
     def test_bad_pack_is_rejected_before_pyocd_or_probe_access(self):
         with patch.object(bridge.importlib.metadata, "version", return_value="0.46.0"), \

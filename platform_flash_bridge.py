@@ -1443,6 +1443,12 @@ def _flash_swd(config, report, image, port, start, limit, capacity, logger,
             raise RuntimeError("pyOCD probe discovery failed: {}".format(probe_doc.get("error", "unknown error")))
         probe_id = _select_swd_probe(probes, probe_hint)
 
+        commander = [*pyocd, "commander", *common, "-M", "attach",
+                     "-f", config["CONFIG_FLASH_SWD_FREQUENCY_HZ"],
+                     "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
+                     "-O", "resume_on_disconnect=false", "--pack", pack,
+                     "--target", target, "--probe", probe_id, "--no-wait"]
+
         _erase_repair_source_swd(
             pyocd, common, pack, target,
             config["CONFIG_FLASH_SWD_FREQUENCY_HZ"], probe_id,
@@ -1473,12 +1479,8 @@ def _flash_swd(config, report, image, port, start, limit, capacity, logger,
                 if ret != 0:
                     return {"success": False, "message": f"ECNVM pyOCD flash failed; CNVM was not started: {output or ret}"}
                 ecnvm_readback = isolated / "ecnvm-readback.bin"
-                command = [*pyocd, "commander", *common, "-M", "attach",
-                    "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
-                    "-f", config["CONFIG_FLASH_SWD_FREQUENCY_HZ"],
-                    "-O", "resume_on_disconnect=false", "--pack", pack, "--target", target,
-                    "--probe", probe_id, "--no-wait", "--command",
-                    "savemem 0x{:08X} {} ecnvm-readback.bin".format(ecnvm_start, ecnvm_transfer_size)]
+                command = [*commander, "--command",
+                           "savemem 0x{:08X} {} ecnvm-readback.bin".format(ecnvm_start, ecnvm_transfer_size)]
                 ret, output = _run_pyocd(command, logger, isolated, env)
                 if ret != 0 or not ecnvm_readback.is_file() or ecnvm_readback.read_bytes() != ecnvm_payload:
                     return {"success": False, "message": "ECNVM readback failed or mismatched; CNVM was not started: {}".format(output or ret)}
@@ -1511,15 +1513,8 @@ def _flash_swd(config, report, image, port, start, limit, capacity, logger,
                 return {"success": False, "message": f"pyOCD flash failed: {output or ret}"}
             if _boolean(config, "CONFIG_FLASH_VERIFY", True):
                 readback_path = isolated / "readback.bin"
-                readback_cmd = [*pyocd, "commander", *common,
-                                "-M", "attach",
-                                "-f", config["CONFIG_FLASH_SWD_FREQUENCY_HZ"],
-                                "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
-                                "-O", "resume_on_disconnect=false",
-                                "--pack", pack,
-                                "--target", target, "--probe", probe_id, "--no-wait",
-                                "--command", "savemem 0x{:08X} {} readback.bin".format(
-                                    start, transfer_size)]
+                readback_cmd = [*commander, "--command",
+                                "savemem 0x{:08X} {} readback.bin".format(start, transfer_size)]
                 ret, output = _run_pyocd(readback_cmd, logger, isolated, env)
                 if ret != 0:
                     return {"success": False, "message": f"pyOCD readback failed: {output or ret}"}
@@ -1543,19 +1538,22 @@ def _flash_swd(config, report, image, port, start, limit, capacity, logger,
                 if ret != 0:
                     return {"success": False, "message": f"factory metadata flash failed: {output or ret}"}
                 metadata_readback = isolated / "metadata-readback.bin"
-                metadata_read_cmd = [*pyocd, "commander", *common,
-                    "-M", "attach",
-                    "-f", config["CONFIG_FLASH_SWD_FREQUENCY_HZ"],
-                    "-O", "auto_unlock=false", "-O", "dap_swj_use_dormant=true",
-                    "-O", "resume_on_disconnect=false", "--pack", pack,
-                    "--target", target, "--probe", probe_id, "--no-wait",
-                    "--command", "savemem 0x{:08X} {} metadata-readback.bin".format(
-                        metadata_base, metadata_size)]
+                metadata_read_cmd = [*commander, "--command",
+                                     "savemem 0x{:08X} {} metadata-readback.bin".format(metadata_base, metadata_size)]
                 ret, output = _run_pyocd(metadata_read_cmd, logger, isolated, env)
                 if (ret != 0 or not metadata_readback.is_file()
                         or metadata_readback.read_bytes() != metadata_payload):
                     return {"success": False,
                             "message": f"factory metadata readback failed: {output or ret}"}
+            # Start the application only after the last write and all requested checks.
+            ret, output = _run_pyocd([*commander, "--command", "reset sysresetreq"],
+                                     logger, isolated, env)
+            if ret != 0:
+                return {"success": False,
+                        "message": f"SWD programming completed but system reset failed: {output or ret}"}
+            if logger:
+                logger.info("SWD system reset issued on probe {}".format(probe_id))
+
             if _boolean(config, "CONFIG_FLASH_VERIFY", True):
                 message = f"SWD download complete; {transfer_size} padded CNVM bytes read back and verified"
             else:
