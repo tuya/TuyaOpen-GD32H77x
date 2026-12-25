@@ -48,6 +48,7 @@ static NW_IP_S s_ap_ip;
 static bool s_ap_ip_valid;
 static NW_IP_S s_station_ip;
 static bool s_station_ip_valid;
+static int s_wifi_ps_support; /* 0 unknown, 1 supported, -1 legacy gateway */
 static bool s_wifi_ps_enabled;
 static uint8_t s_wifi_ps_dtim;
 static bool s_wifi_ps_applied;
@@ -159,26 +160,68 @@ static void wifi_ps_policy_set(bool enabled, uint8_t dtim)
     taskENTER_CRITICAL();
     s_wifi_ps_enabled = enabled;
     s_wifi_ps_dtim = enabled ? dtim : 0U;
-    if (!enabled) s_wifi_ps_applied = false;
     taskEXIT_CRITICAL();
+}
+
+static OPERATE_RET wifi_ps_probe(void)
+{
+    taskENTER_CRITICAL();
+    int support = s_wifi_ps_support;
+    taskEXIT_CRITICAL();
+    if (support) return support > 0 ? OPRT_OK : OPRT_NOT_SUPPORTED;
+
+    char reply[64] = {0};
+    size_t len = 0;
+    at_request_t request = {.command = AT_WIRE_POWER_SAVE_QUERY,
+                            .command_length = sizeof(AT_WIRE_POWER_SAVE_QUERY) - 1U,
+                            .reply = reply, .reply_capacity = sizeof(reply) - 1U,
+                            .reply_length = &len, .timeout_ms = 2000U};
+    at_result_t result = AT_RESULT_NONE;
+    OPERATE_RET status = tuya_at_status_to_oprt(at_device_execute(&request, &result));
+    if (status != OPRT_OK) return status;
+    unsigned mode, interval;
+    if (result == AT_RESULT_ERROR) {
+        support = -1;
+        AT_SUMMARY("legacy VW553, dynamic wifi ps unavailable");
+    } else if (result == AT_RESULT_OK && sscanf(reply, "+TY553XPS:%u,%u", &mode, &interval) == 2 &&
+               mode <= 2U && interval <= 10U) {
+        support = 1;
+    } else {
+        return OPRT_COM_ERROR;
+    }
+    taskENTER_CRITICAL();
+    s_wifi_ps_support = support;
+    taskEXIT_CRITICAL();
+    return support > 0 ? OPRT_OK : OPRT_NOT_SUPPORTED;
 }
 
 static OPERATE_RET wifi_ps_apply(bool enabled, uint8_t dtim)
 {
+    if (enabled) {
+        OPERATE_RET probe = wifi_ps_probe();
+        if (probe != OPRT_OK) return probe;
+    }
     char command[32];
     unsigned mode = enabled ? 2U : 0U;
     unsigned interval = enabled ? dtim : 0U;
     int written = snprintf(command, sizeof(command), AT_WIRE_POWER_SAVE_FMT, mode, interval);
     if (written < 0 || (size_t)written >= sizeof(command)) return OPRT_INVALID_PARM;
-    OPERATE_RET status = wifi_command(command);
+    char reply[64];
+    size_t length = 0;
+    OPERATE_RET status = wifi_execute(command, reply, sizeof(reply), &length, 3000U);
     if (status == OPRT_OK) {
         taskENTER_CRITICAL();
         s_wifi_ps_applied = enabled;
         s_wifi_ps_applied_known = true;
         s_wifi_ps_applied_dtim = enabled ? dtim : 0U;
         taskEXIT_CRITICAL();
+    } else {
+        /* A timed-out write may already have taken effect on the gateway. */
+        taskENTER_CRITICAL();
+        s_wifi_ps_applied_known = false;
+        taskEXIT_CRITICAL();
     }
-    AT_SUMMARY("wifi ps %s dtim=%u status=%d", enabled ? "on" : "off", interval, status);
+    AT_SUMMARY("wifi ps %s listen=%u status=%d", enabled ? "on" : "off", interval, status);
     return status;
 }
 
@@ -205,7 +248,8 @@ static void wifi_ps_restore(void)
     taskEXIT_CRITICAL();
     if (known && applied == enabled && (!enabled || applied_dtim == dtim)) return;
     OPERATE_RET status = wifi_ps_apply(enabled, dtim);
-    if (status != OPRT_OK)
+    if (status == OPRT_NOT_SUPPORTED) wifi_ps_policy_set(false, 0U);
+    else if (status != OPRT_OK)
         AT_SUMMARY("wifi ps restore failed enable=%d dtim=%u status=%d", enabled ? 1 : 0, dtim, status);
 }
 
@@ -1051,14 +1095,16 @@ OPERATE_RET tkl_wifi_set_lp_mode(const BOOL_T enable, const uint8_t dtim)
 {
     // --- BEGIN: user implements ---
     if (enable && (dtim == 0U || dtim > 10U)) return OPRT_INVALID_PARM;
-    wifi_ps_policy_set(enable ? true : false, dtim);
-
-    WF_STATION_STAT_E status;
     taskENTER_CRITICAL();
-    status = s_wifi_station_status;
+    bool connected = s_wifi_station_status == WSS_GOT_IP;
+    bool same = s_wifi_ps_applied_known && s_wifi_ps_applied == !!enable &&
+                (!enable || s_wifi_ps_applied_dtim == dtim);
     taskEXIT_CRITICAL();
-    if (status != WSS_GOT_IP) return OPRT_OK;
-    return wifi_ps_apply(enable ? true : false, dtim);
+    /* Preserve the previous policy on failure. Never retry a legacy command
+     * from the periodic station status path. */
+    OPERATE_RET ret = connected && !same ? wifi_ps_apply(!!enable, dtim) : OPRT_OK;
+    if (ret == OPRT_OK) wifi_ps_policy_set(!!enable, dtim);
+    return ret;
     // --- END: user implements ---
 }
 

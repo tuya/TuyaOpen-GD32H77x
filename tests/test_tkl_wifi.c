@@ -18,6 +18,9 @@ static unsigned s_execute_count;
 static unsigned s_cwjap_count;
 static unsigned s_ps_off_count;
 static unsigned s_ps_on_count;
+static bool s_legacy_ps;
+static unsigned s_ps_queries;
+static bool s_fail_set;
 static unsigned s_last_ps_off_index;
 static unsigned s_last_ps_on_index;
 static unsigned s_last_cwjap_index;
@@ -64,7 +67,23 @@ at_status_t at_device_execute(const at_request_t *request, at_result_t *result)
     assert(request && request->command && request->reply && result);
     snprintf(s_last_command, sizeof(s_last_command), "%s", request->command);
     ++s_execute_count;
+    if (strcmp(request->command, "AT+TY553XPS?") == 0) {
+        ++s_ps_queries;
+        if (s_legacy_ps) {
+            *result = AT_RESULT_ERROR;
+            return OPRT_OK;
+        }
+        const char info[] = "+TY553XPS:0,0\r\nOK\r\n";
+        memcpy(request->reply, info, sizeof(info));
+        *request->reply_length = sizeof(info) - 1U;
+        *result = AT_RESULT_OK;
+        return OPRT_OK;
+    }
     if (strncmp(request->command, "AT+TY553XPS=", sizeof("AT+TY553XPS=") - 1U) == 0) {
+        if (s_fail_set) {
+            *result = AT_RESULT_ERROR;
+            return OPRT_OK;
+        }
         if (strcmp(request->command, "AT+TY553XPS=0,0") == 0) {
             ++s_ps_off_count;
             s_last_ps_off_index = s_execute_count;
@@ -134,8 +153,9 @@ static void wifi_event(WF_EVENT_E event, void *arg)
     ++s_event_count;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    s_legacy_ps = argc == 2 && !strcmp(argv[1], "--legacy-ps");
     assert(tkl_wifi_init(wifi_event) == OPRT_OK);
     assert(strcmp(s_last_command, "AT+TY553XPS=0,0") == 0);
     assert(s_ps_off_count == 1U);
@@ -259,6 +279,13 @@ int main(void)
     assert(tkl_wifi_station_connect((const int8_t *)"router", (const int8_t *)"12345678") == OPRT_OK);
     assert(s_ap_teardown_true_count > 0U && !s_ap_teardown_flag);
     assert(s_event_count == 1U && s_last_event == WFE_CONNECTED);
+    assert(s_ps_queries == 1U);
+    if (s_legacy_ps) {
+        assert(tkl_wifi_set_lp_mode(TRUE, 3) == OPRT_NOT_SUPPORTED);
+        assert(tkl_wifi_set_lp_mode(TRUE, 1) == OPRT_NOT_SUPPORTED);
+        assert(s_ps_queries == 1U && s_ps_on_count == 0U);
+        return 0;
+    }
     assert(s_last_ps_off_index < s_last_cwjap_index && s_last_cwjap_index < s_last_ps_on_index);
     assert(strcmp(s_last_command, "AT+TY553XPS=2,3") == 0);
     assert(s_ps_on_count == 1U);
@@ -268,6 +295,11 @@ int main(void)
     assert(s_execute_count == before_policy + 1U);
     assert(strcmp(s_last_command, "AT+TY553XPS=2,4") == 0);
     assert(s_ps_on_count == 2U);
+    assert(tkl_wifi_set_lp_mode(TRUE, 4) == OPRT_OK);
+    assert(s_ps_on_count == 2U);
+    s_fail_set = true;
+    assert(tkl_wifi_set_lp_mode(FALSE, 0) == OPRT_COM_ERROR);
+    s_fail_set = false;
     assert(tkl_wifi_set_lp_mode(FALSE, 0) == OPRT_OK);
     assert(strcmp(s_last_command, "AT+TY553XPS=0,0") == 0);
 

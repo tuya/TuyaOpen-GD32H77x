@@ -179,6 +179,7 @@ target_include_directories(test_tkl_wifi PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../src/tal_system/include")
 target_compile_definitions(test_tkl_wifi PRIVATE GD32H77DXW USE_STDPERIPH_DRIVER GD32H77X_TKL_WIFI_TEST)
 add_test(NAME tkl_wifi_response_contract COMMAND test_tkl_wifi)
+add_test(NAME tkl_wifi_legacy_ps COMMAND test_tkl_wifi --legacy-ps)
 
 set(TUYA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 
